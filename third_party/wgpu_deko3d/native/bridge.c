@@ -367,22 +367,38 @@ void dkBhReport(DkResult result, const char *message) {
     debug_message(NULL, "deko3d", result, message);
 }
 
+// A block of GPU memory, or NULL when the heap has no room for it: the callers report that as out
+// of memory, which the renderer survives where it can (terrain pages, frame targets: #13624).
+// deko3d's release library never returns NULL for it itself: when its own allocation for a block
+// fails, dkMemBlockCreate raises DkResult_OutOfMemory, which aborts the process (LIBNX ABORT
+// 2359-0003, `MAKERESULT(359, DkResult_OutOfMemory)` in dk_device.cpp's RaiseError). So the
+// block's memory is allocated here, as deko3d's default allocator would (aligned_alloc), and
+// handed to it as the block's storage; destroy_memory frees it.
 static DkMemBlock make_memory(DkDevice device, uint64_t size, uint32_t flags) {
     const uint64_t mask = DK_MEMBLOCK_ALIGNMENT - 1;
     if (!size || size > UINT32_MAX - mask)
         return NULL;
-    DkMemBlockMaker maker;
-    dkMemBlockMakerDefaults(&maker, device, (uint32_t)((size + mask) & ~mask));
-    maker.flags = flags;
+    const uint32_t aligned = (uint32_t)((size + mask) & ~mask);
     uint64_t started = armGetSystemTick();
-    DkMemBlock block = dkMemBlockCreate(&maker);
+    void *storage = aligned_alloc(DK_MEMBLOCK_ALIGNMENT, aligned);
+    DkMemBlock block = NULL;
+    if (storage) {
+        DkMemBlockMaker maker;
+        dkMemBlockMakerDefaults(&maker, device, aligned);
+        maker.flags = flags;
+        maker.storage = storage;
+        block = dkMemBlockCreate(&maker);
+    }
     stat_end(stat_block_create, started);
     return block;
 }
 
 static void destroy_memory(DkMemBlock block) {
     uint64_t started = armGetSystemTick();
+    // make_memory's storage: every block is CPU-mapped, at the address it was given.
+    void *storage = dkMemBlockGetCpuAddr(block);
     dkMemBlockDestroy(block);
+    free(storage);
     stat_end(stat_block_destroy, started);
 }
 

@@ -92,12 +92,13 @@ impl Loading {
     }
 
     /// Switch commits to the full renderer on entry, not while browsing the
-    /// title. A failed core load still exits immediately.
+    /// title: once a world is to open, or Create New World reads its data
+    /// (`StartupMenu::needs_game`). A failed core load still exits immediately.
     fn can_finish(&self, defer_until_entry: bool) -> bool {
         match &self.loaded {
             Some(Err(_)) => true,
             Some(Ok(loaded)) if defer_until_entry => {
-                self.menu.pending.is_some()
+                self.menu.needs_game()
                     && loaded
                         .rest_loader
                         .as_ref()
