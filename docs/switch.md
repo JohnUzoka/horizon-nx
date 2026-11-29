@@ -383,3 +383,10 @@ the card sees the `xn--` names.
 - Whether deko3d's ZCULL (the hardware's coarse depth rejection) engages for Horizon's depth buffer
   is unmeasured.
 - The effect of render distance and far-terrain detail on deko3d's GPU time is untested.
+- Classic (`shaders/`) packs show some blocks with another block's texture on deko3d (0.3.0,
+  horizon-nx#13; Vulkan and DirectX 12 on PCs draw them right). The packs build and run; the cause
+  isn't known yet. Two `env.txt` switches narrow it down: `HORIZON_PACK_ATLAS=grid` gives the packs'
+  terrain the block atlas built by copies (a grid of 64 px cells) instead of the stitched one
+  drawn sprite by sprite, and `HORIZON_PACK_ATLAS_DUMP=1` writes each atlas made to the game folder
+  as `pack_atlas.png`, with the table terrain reads it by as `pack_atlas.txt` (one line per sprite
+  layer: its corner and side in atlas pixels).

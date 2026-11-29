@@ -109,6 +109,23 @@ fn stitch_mip_level(sides: &[u32], option: u32) -> u32 {
     level.min(option)
 }
 
+/// `HORIZON_PACK_ATLAS=grid` (read once; a diagnostic for #13 on the Switch): flat draws also get
+/// the grid of array-sized cells, which copies make, instead of the stitched atlas `BLIT` draws.
+/// Their table (`rects_table`) then names the grid's cells, so a pack reads another `atlasSize`.
+pub(super) fn grid_requested() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("HORIZON_PACK_ATLAS").as_deref() == Ok("grid"));
+    *ON
+}
+
+/// `HORIZON_PACK_ATLAS_DUMP=1` (read once; a diagnostic): every atlas made is written to the game
+/// folder (`PackAtlas::dump`).
+pub(super) fn dump_requested() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("HORIZON_PACK_ATLAS_DUMP").as_deref() == Ok("1"));
+    *ON
+}
+
 impl PackAtlas {
     /// Copies `layers` layers of `arrays` (`split` per array, `sprite` pixels wide, `levels`
     /// mip levels); `None` when the grid is larger than the device allows.
@@ -407,6 +424,88 @@ impl PackAtlas {
     /// The atlas's size in pixels (`atlasSize`).
     pub fn size(&self) -> [u32; 2] {
         [self.texture.width(), self.texture.height()]
+    }
+
+    /// Writes the atlas's first level as `pack_atlas.png` in `dir`, and the table flat terrain
+    /// reads (`rects_table`) as `pack_atlas.txt` beside it: one line per sprite layer, its top
+    /// left corner and side in atlas pixels. A diagnostic (`HORIZON_PACK_ATLAS_DUMP=1`): it waits
+    /// for the GPU.
+    pub fn dump(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dir: &std::path::Path,
+    ) -> Result<(), String> {
+        use std::fmt::Write as _;
+        let [width, height] = self.size();
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Shader pack block atlas dump"),
+            size: u64::from(row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        {
+            let data = buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| e.to_string())?;
+            for y in 0..height as usize {
+                let start = y * row as usize;
+                pixels.extend_from_slice(&data[start..start + width as usize * 4]);
+            }
+        }
+        buffer.unmap();
+        let file = std::fs::File::create(dir.join("pack_atlas.png")).map_err(|e| e.to_string())?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&pixels))
+            .map_err(|e| e.to_string())?;
+        let mut text = format!(
+            "# {} block atlas, {width}x{height}, {} levels\n# layer x y side\n",
+            if self.is_stitched() {
+                "stitched"
+            } else {
+                "grid"
+            },
+            self.texture.mip_level_count()
+        );
+        for (layer, rect) in self.rects_table().chunks_exact(2).enumerate() {
+            let _ = writeln!(
+                text,
+                "{layer} {} {} {}",
+                rect[0] & 0xffff,
+                rect[0] >> 16,
+                rect[1]
+            );
+        }
+        std::fs::write(dir.join("pack_atlas.txt"), text).map_err(|e| e.to_string())
     }
 
     /// Copies `layers` from the sprite arrays again, every level.
@@ -1089,6 +1188,49 @@ mod tests {
             ]
         );
         assert_eq!([at(9, 5), at(8, 4), at(10, 6)], [[100, 0, 0, 255]; 3]);
+    }
+
+    /// `HORIZON_PACK_ATLAS_DUMP`: the dump is the atlas's first level, pixel for pixel, and its
+    /// table, one line per layer (the atlas of `stitched_sprites_keep_their_own_size_and_padding`).
+    #[test]
+    fn dump_writes_the_first_level_and_the_rect_table() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let array = upscaled_array(&device, &queue, &[2, 4, 1]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let atlas =
+            PackAtlas::stitched(&device, &mut encoder, &[array], 3, 4, &[2, 4, 1], 0, 0).unwrap();
+        queue.submit([encoder.finish()]);
+        let dir = std::env::temp_dir().join(format!("pack-atlas-dump-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        atlas.dump(&device, &queue, &dir).unwrap();
+        let text = std::fs::read_to_string(dir.join("pack_atlas.txt")).unwrap();
+        let png = std::fs::read(dir.join("pack_atlas.png")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            text,
+            "# stitched block atlas, 16x8, 1 levels\n# layer x y side\n0 9 1 2\n1 1 1 4\n2 9 5 1\n"
+        );
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (16, 8));
+        let at = |x: usize, y: usize| {
+            let i = (y * 16 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Layer 0's own pixels and layer 2's, as the atlas holds them.
+        assert_eq!(
+            [at(9, 1), at(10, 2), at(9, 5)],
+            [[0, 0, 0, 255], [0, 16, 16, 255], [100, 0, 0, 255]]
+        );
     }
 
     fn material_fixture(animated: bool) {
