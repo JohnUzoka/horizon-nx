@@ -663,10 +663,15 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
             ],
         ),
     ];
-    // The fork forces ticking serial, so Parallel Tick would be a no-op setting.
+    // The fork forces ticking serial, so Parallel Tick would be a no-op setting. Frame
+    // generation isn't offered on the Switch (`FrameGeneration::AVAILABLE`).
     for (_, groups) in &mut pages {
         for (_, rows) in groups {
-            rows.retain(|r| !matches!(r.item, Item::Horizon(H::ParallelTick)));
+            rows.retain(|r| match r.item {
+                Item::Horizon(H::ParallelTick) => false,
+                Item::Horizon(H::FrameGeneration) => FrameGeneration::AVAILABLE,
+                _ => true,
+            });
         }
     }
     // Only Windows and Linux have more than one graphics API, translucent batching (Metal
