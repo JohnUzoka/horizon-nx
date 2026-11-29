@@ -7313,7 +7313,12 @@ impl Renderer {
             } else {
                 0
             };
-            let stitched = flat
+            // `HORIZON_PACK_ATLAS=grid`: flat draws get the grid too (`pack_atlas::grid_requested`).
+            let grid = pack_atlas::grid_requested();
+            if flat && grid {
+                log::info!("shader pack block atlas: a grid (HORIZON_PACK_ATLAS=grid)");
+            }
+            let stitched = (flat && !grid)
                 .then(|| {
                     pack_atlas::PackAtlas::stitched(
                         &self.device,
@@ -7327,7 +7332,7 @@ impl Renderer {
                     )
                 })
                 .flatten();
-            if flat && stitched.is_none() {
+            if flat && !grid && stitched.is_none() {
                 log::warn!(
                     "shader pack block atlas: the sprites don't stitch on this device, a grid instead"
                 );
@@ -7355,6 +7360,19 @@ impl Renderer {
             });
             self.pack_atlas = atlas;
             self.queue.submit([encoder.finish()]);
+            if pack_atlas::dump_requested()
+                && let Some(atlas) = &self.pack_atlas
+            {
+                // The game folder, beside `shaderpacks/`.
+                let dir = std::env::current_dir().unwrap_or_default();
+                match atlas.dump(&self.device, &self.queue, &dir) {
+                    Ok(()) => log::info!(
+                        "shader pack block atlas: wrote pack_atlas.png and pack_atlas.txt in {}",
+                        dir.display()
+                    ),
+                    Err(e) => log::warn!("shader pack block atlas: no dump: {e}"),
+                }
+            }
         }
         self.pack_terrain_flat = flat;
         Some(
