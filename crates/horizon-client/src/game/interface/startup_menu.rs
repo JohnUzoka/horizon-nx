@@ -292,6 +292,14 @@ impl StartupMenu {
         self.perf.world_opening();
     }
 
+    /// Whether what is waiting needs the game: a world to open, or Create New World's read of
+    /// the world generation data (`title.preparing`), which only `Game::poll_world_creation`
+    /// runs. The menu has no registry or data packs for it, so the title would stay on
+    /// "Preparing for world creation..." for good.
+    pub(super) fn needs_game(&self) -> bool {
+        self.pending.is_some() || self.title.as_ref().is_some_and(Title::preparing)
+    }
+
     fn shortcut(&mut self, event: &KeyEvent) -> Option<clipboard::EditShortcut> {
         let edit = if cfg!(target_os = "macos") {
             self.modifiers.super_key()
@@ -2418,6 +2426,40 @@ mod tests {
             if address == "localhost:25565" && name == "Guest")
         );
         assert!(menu.pending.take().is_none(), "an entry is consumed once");
+    }
+
+    #[test]
+    fn create_new_world_from_the_world_list_hands_the_title_to_the_game() {
+        // horizon-nx#12 and #13: on the Switch the menu keeps the title until something needs the
+        // game (`Loading::can_finish`). Create New World over a world list asks for the world
+        // generation data first, which only the game reads; a menu that waited for a world entry
+        // stayed on "Preparing for world creation..." until a world had been played.
+        let root = std::env::temp_dir().join(format!(
+            "horizon-startup-create-from-list-{}",
+            std::process::id()
+        ));
+        let mut title = Title::new(root.join("saves"), &root, "");
+        title.mode = horizon_client::title::Mode::Select {
+            worlds: Vec::new(),
+            selected: None,
+        };
+        let mut menu = StartupMenu {
+            title: Some(title),
+            ..Default::default()
+        };
+        assert!(!menu.needs_game(), "browsing the title stays in the menu");
+        let title = menu.title.as_mut().unwrap();
+        title.focused_button = Some(11);
+        assert_eq!(title.confirm_key_size((480.0, 262.0)), (Action::None, true));
+        assert!(title.preparing());
+        assert!(menu.needs_game(), "the game reads the world generation data");
+        // The game's read ends with the create screen (`Game::poll_world_creation`).
+        menu.title.as_mut().unwrap().finish_preparing();
+        assert!(matches!(
+            menu.title.as_ref().unwrap().mode,
+            horizon_client::title::Mode::Create { .. }
+        ));
+        assert!(!menu.needs_game());
     }
 
     #[test]
