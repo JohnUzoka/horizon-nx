@@ -58,6 +58,17 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
   deko3d.
 - **GPU Culling is unavailable.** It needs count draws (`MULTI_DRAW_INDIRECT_COUNT`), which the
   backend doesn't offer, so the render thread's walk decides what is drawn (`gpu_culling::supported`).
+- **Frame Generation is unavailable.** Video Settings doesn't offer it on the Switch, and a saved
+  `frameGeneration:fsr3.1` reads as off (`FrameGeneration::AVAILABLE`). FSR 3.1's passes cost the
+  GPU 70-82 ms a frame under NVK, several real frames for each one made, and 0.3.0 closed when it
+  was turned on (horizon-nx#13). Its shaders do compile with UAM 1.1.0 and fit the backend's
+  bindings; what it would cost on deko3d is unmeasured.
+- **A GPU memory block that doesn't fit is an error, not an abort.** deko3d's release library aborts
+  the process when a memory block can't be allocated (LIBNX ABORT 2359-0003: module 359,
+  `DkResult_OutOfMemory`), so the backend allocates each block's memory itself and reports a
+  failure as out of memory (`native/bridge.c`'s `make_memory`). Where the renderer has a fallback,
+  as on Vulkan (#13624: a terrain page, a frame target), it does without what didn't fit; elsewhere
+  wgpu's error handler stops the game with the allocation's name in the log.
 - **Occlusion culling runs.** UAM compiles the shaders' `layout(early_fragment_tests)` and deko3d
   forces the early depth test for them, so the test runs as on Vulkan (`gfx/cull.rs`). In the forest
   benchmark below it saves 2.4 ms of GPU time per frame where terrain is hidden and costs about 1 ms
