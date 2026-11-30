@@ -200,6 +200,25 @@ fn no_room_for_its_targets_turns_frame_generation_off() {
     run.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 }
 
+/// Released (turned off, a shader pack on), it keeps none of its video memory, and makes it
+/// again when it runs again, from a reset.
+#[test]
+fn released_frame_generation_keeps_nothing_and_starts_again() {
+    let Some(mut run) = Run::new() else {
+        return;
+    };
+    let made = texture(&run.device, FLOAT);
+    let made_view = made.create_view(&Default::default());
+    let still = light([0, 0]);
+    assert_eq!(run.frame(&still, &made_view), Some(false));
+    run.fg.release();
+    assert!(run.fg.gpu.is_none() && run.fg.motion.is_none());
+    let atlas = of::upload(&run.device, &run.queue, [1, 1], &[0; 4]);
+    (run.fg).track_entities(&run.device, &atlas, &[], &[], glam::DVec3::ZERO);
+    assert_eq!(run.frame(&still, &made_view), Some(false));
+    assert_eq!(run.frame(&still, &made_view), Some(true));
+}
+
 /// A highlight at 8 times paper white among primaries, moving 4 pixels: the made frame has
 /// it halfway, as bright, and holds no negative or non-finite value. Light past 1 would
 /// spill out of the optical flow's 8-bit luma without the float frame's.

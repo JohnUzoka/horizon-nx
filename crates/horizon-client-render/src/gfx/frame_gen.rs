@@ -156,10 +156,22 @@ impl FrameGen {
     /// `out_of_room` but for the present thread, which shows the frame being drawn: the next
     /// frame finds it `no_room` and stops it.
     pub(super) fn drop_made(&mut self) {
+        self.forget();
+        self.no_room = true;
+    }
+
+    /// Stopped for longer than a menu: turned off, or a shader pack's passes or a native
+    /// pipeline draw the frame. What it made goes (~60 MB at 1280x720, and the targets at
+    /// the render size), to be made again if it runs again.
+    pub(super) fn release(&mut self) {
+        self.stop();
+        self.forget();
+    }
+
+    fn forget(&mut self) {
         self.gpu = None;
         self.offscreen_generated = None;
         self.motion = None;
-        self.no_room = true;
     }
 
     /// Ends frame generation's frames and present thread: before the surface is
