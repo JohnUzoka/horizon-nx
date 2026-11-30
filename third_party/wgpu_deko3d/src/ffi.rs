@@ -212,6 +212,7 @@ unsafe extern "C" {
     pub fn dkp_present(swapchain: *mut c_void, slot: i32) -> bool;
 
     pub fn dkp_chunk_pool_limit() -> u32;
+    pub fn dkp_set_chunk_pool(limit: u32);
     pub fn dkp_stats(out: *mut u64);
 
     pub fn dkp_uam_compile(stage: i32, glsl: *const c_char, size: *mut usize) -> *mut u8;

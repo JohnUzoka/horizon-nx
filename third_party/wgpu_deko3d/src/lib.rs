@@ -147,6 +147,11 @@ impl Context {
             log::info!(target: "deko3d::timing", "gpfifo ring budget {budget}, batches of {batch}");
             unsafe { ffi::dkp_set_ring_budget(budget, batch) };
         }
+        // WGPU_DEKO3D_CHUNK_POOL=n keeps up to n retired 64 KiB command chunks (0: none).
+        if let Some(limit) = std::env::var("WGPU_DEKO3D_CHUNK_POOL").ok().and_then(|v| v.trim().parse().ok()) {
+            log::info!(target: "deko3d::timing", "command chunk pool of {limit}");
+            unsafe { ffi::dkp_set_chunk_pool(limit) };
+        }
         let handle = Handle::new(unsafe { ffi::dkp_open() }).ok_or(hal::DeviceError::Lost)?;
         Ok(Self { raw: Arc::new(NativeContext { handle, lost: AtomicBool::new(false), shaders: Default::default() }) })
     }

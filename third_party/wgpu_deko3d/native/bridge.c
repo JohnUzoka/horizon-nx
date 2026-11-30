@@ -53,11 +53,20 @@ void dkp_set_ring_budget(uint32_t budget, uint32_t batch) {
     }
 }
 
-// Retired command-memory chunks kept for reuse. 0 restores per-encoder create/destroy.
+// Retired command-memory chunks kept for reuse. 0 restores per-encoder create/destroy. Each
+// encoder holds at least one chunk until its submission's fence, and a shader pack's frame has
+// ~50 encoders with three or four frames on the ring: with 64 pooled, the retired bursts
+// overflowed the pool and 7.5 chunks a frame were made and destroyed again, 5-8 ms of
+// block_create and block_destroy per frame (031 iris2-pack deko3d::timing). 256 retains at most
+// 16 MiB. dkp_set_chunk_pool changes it for measurements (WGPU_DEKO3D_CHUNK_POOL).
 #ifndef DKP_CHUNK_POOL
-#define DKP_CHUNK_POOL 64
+#define DKP_CHUNK_POOL 256
 #endif
-static const uint32_t chunk_pool_limit = DKP_CHUNK_POOL;
+static uint32_t chunk_pool_limit = DKP_CHUNK_POOL;
+
+void dkp_set_chunk_pool(uint32_t limit) {
+    __atomic_store_n(&chunk_pool_limit, limit, __ATOMIC_RELAXED);
+}
 
 // Memory only copies and the CPU touch (staging, readback, uploads): the GPU bypasses its L2, so
 // neither side needs cache maintenance. Other memory is GPU cached and CPU mapped too: mappable
@@ -94,7 +103,7 @@ static void stat_end(int kind, uint64_t started) {
 }
 
 uint32_t dkp_chunk_pool_limit(void) {
-    return chunk_pool_limit;
+    return __atomic_load_n(&chunk_pool_limit, __ATOMIC_RELAXED);
 }
 
 // Writes {calls, ns (or amount)} per kind, then resets the counters.
@@ -1133,7 +1142,7 @@ void dkp_cmd_free(void *ptr) {
         CommandChunk *chunk = cmd->chunk;
         cmd->chunk = chunk->previous;
         mutexLock(&ctx->alloc_lock);
-        bool pooled = ctx->free_count < chunk_pool_limit;
+        bool pooled = ctx->free_count < __atomic_load_n(&chunk_pool_limit, __ATOMIC_RELAXED);
         if (pooled) {
             chunk->previous = ctx->free_chunks;
             ctx->free_chunks = chunk;
