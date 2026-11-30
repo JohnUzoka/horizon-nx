@@ -63,6 +63,20 @@ fn strips_of(
     programs: Vec<(String, String)>,
     alphas: [u8; 4],
 ) -> Option<([Option<[u8; 3]>; 3], Option<Vec<String>>)> {
+    strips_drawn(programs, alphas, None)
+}
+
+/// Vertices of the strips (six a strip) the renderer lists as opaque quads, then as the rest.
+type Split = (std::ops::Range<u32>, std::ops::Range<u32>);
+
+/// `strips_of`, where with `split` the renderer lists solid terrain's opaque quads apart
+/// (`Gpu::split_solid`) as those vertices; the pack must then ask for the two lists.
+#[allow(clippy::type_complexity)]
+fn strips_drawn(
+    programs: Vec<(String, String)>,
+    alphas: [u8; 4],
+    split: Option<Split>,
+) -> Option<([Option<[u8; 3]>; 3], Option<Vec<String>>)> {
     let Some(gpu) = Gpu::new() else {
         eprintln!("TERRAIN_PARTS_NO_ADAPTER");
         return None;
@@ -99,6 +113,7 @@ fn strips_of(
     })];
     let color = gpu.texture(T::Rgba8Unorm);
     let depth = gpu.texture(T::Depth32Float);
+    super::SPLIT_SOLID.set(split.is_some());
     let mut post = gpu.load(
         files,
         World {
@@ -124,6 +139,7 @@ fn strips_of(
         },
         inputs,
     );
+    super::SPLIT_SOLID.set(false);
     let opaque = u32::from(crate::mesher::OPAQUE_LAYER);
     let mut vertices: Vec<u32> = Vec::new();
     for (i, layer) in [opaque | 1, 2, u32::from(LAVA)].into_iter().enumerate() {
@@ -148,12 +164,19 @@ fn strips_of(
     let undrawn = (!post.has_terrain()).then(|| post.notes.clone());
     let hud = HudBatch::scratch(SIZE);
     let frame = fixture_frame(&hud);
+    let asked = std::cell::Cell::new(false);
     let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
-        if list == TerrainList::Solid {
-            rp.set_vertex_buffer(0, buffer.slice(..));
-            rp.draw(0..18, 0..1);
-        }
+        let vertices = match (list, &split) {
+            (TerrainList::Solid, _) => 0..18,
+            (TerrainList::SolidOpaque, Some((opaque, _))) => opaque.clone(),
+            (TerrainList::SolidRest, Some((_, rest))) => rest.clone(),
+            _ => return,
+        };
+        asked.set(asked.get() || list == TerrainList::SolidOpaque);
+        rp.set_vertex_buffer(0, buffer.slice(..));
+        rp.draw(vertices, 0..1);
     });
+    assert_eq!(asked.get(), split.is_some(), "the opaque list asked for");
     // Every pixel of each strip (columns 0-4, 6-9 and 11-15; 5 and 10 straddle two strips).
     let colour = |x: usize, y: usize| {
         let [r, g, b, _] = pixels[y * SIZE[0] as usize + x];
@@ -316,6 +339,24 @@ fn cutout_terrain_keeps_alphas_above_0_5_and_solid_terrain_keeps_all() {
         let want = [Some(GREEN), cutout.then_some(BLUE), Some(GREEN)];
         assert_eq!(got, want, "split programs writing alpha {alpha}");
     }
+}
+
+/// Where the renderer lists opaque quads apart (the Switch, Metal), one-pass `gbuffers_terrain`
+/// draws them through its pipeline without the cutout test, then the rest through its own: the
+/// same picture. Listed wrongly with the cutout quad, that quad keeps alpha 0.05, so the
+/// opaque pipeline did draw it.
+#[test]
+fn one_pass_terrain_draws_opaque_quads_without_the_cutout_test() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let files = || program("gbuffers_terrain", RED, 0.05).to_vec();
+    let Some((one_pass, _)) = strips_drawn(files(), [255; 4], None) else {
+        return;
+    };
+    assert_eq!(one_pass, [Some(RED), None, Some(RED)]);
+    let split = strips_drawn(files(), [255; 4], Some((0..6, 6..18)));
+    assert_eq!(split.map(|s| s.0), Some(one_pass));
+    let wrong = strips_drawn(files(), [255; 4], Some((0..12, 12..18)));
+    assert_eq!(wrong.map(|s| s.0), Some([Some(RED); 3]));
 }
 
 /// `alphaTestRef` in the same probes: 0 for solid terrain and 0.5 for cutout terrain, through

@@ -142,6 +142,11 @@ pub struct Error {
 pub struct Program {
     pub vertex: naga::Module,
     pub fragment: naga::Module,
+    /// With terrain's two parts in one pass (`GbuffersInputs::parts`): the fragment stage for
+    /// solid quads alone, without the cutout part's alpha test. Drawn only over solid quads it
+    /// renders what `fragment` does, and as it never discards, the GPU keeps its early depth
+    /// test. `None` without parts, or when the pack's own code discards anyway.
+    pub fragment_opaque: Option<naga::Module>,
     pub interface: Interface,
     /// Non-fatal translation diagnostics, located in the authored source.
     pub notes: Vec<Error>,
@@ -695,18 +700,22 @@ fn translate(
         writeln!(fragment_main, "    {copy}").unwrap();
     }
     // With `out` variables the pack tests alpha itself.
+    let mut opaque_main = None;
     if let Some(g) = gbuffers
         && f.outputs.contains(&0)
         && !f.frag_outs.iter().any(|(n, _)| *n == 0)
     {
         match parts {
-            Some((_, [solid, cutout])) => writeln!(
-                fragment_main,
-                "    if (hz_cutout == 0u) {{\n    {}    }} else {{\n    {}    }}",
-                alpha_test(solid),
-                alpha_test(cutout)
-            )
-            .unwrap(),
+            Some((_, [solid, cutout])) => {
+                opaque_main = Some(format!("{fragment_main}{}}}\n", alpha_test(solid)));
+                writeln!(
+                    fragment_main,
+                    "    if (hz_cutout == 0u) {{\n    {}    }} else {{\n    {}    }}",
+                    alpha_test(solid),
+                    alpha_test(cutout)
+                )
+                .unwrap()
+            }
             None => fragment_main.push_str(&alpha_test(g.alpha_test)),
         }
     }
@@ -727,6 +736,14 @@ fn translate(
     }
     let vertex_module = compile(&v, &v_text, header(&v).lines().count());
     let fragment_module = compile(&f, &f_text, header(&f).lines().count());
+    // A variant that fails to compile or discards anyway is left out: the one-pass program
+    // draws every quad then.
+    let fragment_opaque = opaque_main.and_then(|main| {
+        let text = format!("{}{}{main}", header(&f), f.rewrite(&samplers, &uniforms));
+        compile(&f, &text, header(&f).lines().count())
+            .ok()
+            .filter(|m| !discards(m))
+    });
     let (vertex, fragment) = match (vertex_module, fragment_module) {
         (Ok(v), Ok(f)) => (v, f),
         (a, b) => return Err(a.err().into_iter().chain(b.err()).flatten().collect()),
@@ -766,7 +783,26 @@ fn translate(
         },
         vertex,
         fragment,
+        fragment_opaque,
     })
+}
+
+/// Whether any function of `module` can `discard` (naga's `Kill`).
+fn discards(module: &naga::Module) -> bool {
+    fn block(b: &naga::Block) -> bool {
+        b.iter().any(|s| match s {
+            naga::Statement::Kill => true,
+            naga::Statement::Block(b) => block(b),
+            naga::Statement::If { accept, reject, .. } => block(accept) || block(reject),
+            naga::Statement::Switch { cases, .. } => cases.iter().any(|c| block(&c.body)),
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => block(body) || block(continuing),
+            _ => false,
+        })
+    }
+    module.functions.iter().any(|(_, f)| block(&f.body))
+        || module.entry_points.iter().any(|e| block(&e.function.body))
 }
 
 /// GLSL: `test` applied to output 0, a statement of `main`.
@@ -2598,6 +2634,45 @@ in VertexData {{ {member} }} vIn;
                 .any(|f| format!("{:?}", f.body).contains("Kill"));
             // With `out` variables the pack tests alpha itself.
             assert_eq!(kill, kills, "{fsh}");
+        }
+    }
+
+    /// Terrain's parts in one pass: the opaque variant leaves the cutout test out, so it never
+    /// discards, unless the pack's own code does; without parts there is none.
+    #[test]
+    fn the_opaque_variant_of_one_pass_terrain_never_discards() {
+        let vsh = "#version 120\nvoid main() { gl_Position = ftransform(); }\n";
+        let plain = "#version 120\nvoid main() { gl_FragData[0] = vec4(0.5); }\n";
+        let own = "#version 120\nuniform float x;\nvoid main() { if (x > 0.5) discard; gl_FragData[0] = vec4(0.5); }\n";
+        let kills = |m: &naga::Module| super::discards(m);
+        for (fsh, parts, opaque) in [
+            (plain, true, Some(false)),
+            (own, true, None),
+            (plain, false, None),
+        ] {
+            let files = [
+                ("shaders/gbuffers_terrain.vsh", vsh),
+                ("shaders/gbuffers_terrain.fsh", fsh),
+            ];
+            let pack = Pack::from_zip_bytes("P.zip", zip(&files)).unwrap();
+            let m = Macros::standard();
+            let inputs = GbuffersInputs {
+                body: "    hz_Vertex = vec4(0.0, 0.0, 0.0, 1.0);\n".into(),
+                parts: parts.then(|| super::Parts {
+                    solid: "hz_Vertex.x > 0.0".into(),
+                    cutout_alpha_test: AlphaTest::parse("GREATER 0.1").unwrap(),
+                }),
+                ..Default::default()
+            };
+            let p = translate_gbuffers(
+                &preprocess(&pack, "gbuffers_terrain.vsh", &m),
+                &preprocess(&pack, "gbuffers_terrain.fsh", &m),
+                Target::Buffers,
+                &inputs,
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(kills(&p.fragment), parts || fsh == own, "{fsh}");
+            assert_eq!(p.fragment_opaque.as_ref().map(kills), opaque, "{fsh} {parts}");
         }
     }
 

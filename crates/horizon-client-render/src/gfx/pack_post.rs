@@ -367,6 +367,22 @@ fn shadow_copies(pass: &Pass) -> u16 {
 /// The format of the sink of passes that write only images.
 const SINK: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: packs built on this thread take `Gpu::split_solid` whatever the backend.
+    pub(super) static SPLIT_SOLID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn forced_split_solid() -> bool {
+    SPLIT_SOLID.get()
+}
+
+#[cfg(not(test))]
+fn forced_split_solid() -> bool {
+    false
+}
+
 /// What packs use of the device beyond drawing. OpenGL ES and older drivers lack some of it: a
 /// program that needs what is missing is skipped with a note, and the game runs on without it.
 #[derive(Clone, Copy)]
@@ -380,6 +396,9 @@ struct Gpu {
     /// `clear_texture`; without it images are cleared by copying zeros.
     clear: bool,
     adapter_formats: bool,
+    /// The renderer lists solid terrain's opaque quads apart (gfx.rs's `split_solid_terrain`):
+    /// a one-pass terrain program gets its pipeline without the cutout test for them.
+    split_solid: bool,
 }
 
 impl Gpu {
@@ -395,9 +414,12 @@ impl Gpu {
             clear: features.contains(wgpu::Features::CLEAR_TEXTURE),
             adapter_formats: features
                 .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
+            split_solid: super::split_solid_terrain(adapter.get_info().backend)
+                || forced_split_solid(),
         };
         // `HORIZON_SHADER_PACK_WITHOUT=compute,indirect,fragment-storage,vertex-storage,clear` tries the
-        // fallbacks on a device that has it all.
+        // fallbacks on a device that has it all; `opaque-split` draws one-pass terrain's opaque
+        // quads through its own program, as elsewhere than the Switch and Metal.
         let without = std::env::var("HORIZON_SHADER_PACK_WITHOUT").unwrap_or_default();
         for w in without.split(',') {
             match w.trim() {
@@ -406,6 +428,7 @@ impl Gpu {
                 "fragment-storage" => gpu.fragment_storage = false,
                 "vertex-storage" => gpu.vertex_storage = false,
                 "clear" => gpu.clear = false,
+                "opaque-split" => gpu.split_solid = false,
                 _ => {}
             }
         }
@@ -470,6 +493,9 @@ struct Pass {
     /// The entity program without colour writes, for the boats' water patches
     /// (`RenderTypes.waterMask`: depth only, so no water shows inside a hull).
     water_mask: Option<Slot<wgpu::RenderPipeline>>,
+    /// The terrain program for solid terrain's opaque quads, without the cutout part's alpha
+    /// test (`Program::fragment_opaque`), where the renderer lists them apart (`Gpu::split_solid`).
+    opaque: Option<Slot<wgpu::RenderPipeline>>,
     layout: wgpu::BindGroupLayout,
     ubo: wgpu::Buffer,
     block: Vec<u8>,
@@ -1231,10 +1257,14 @@ fn attach(
 }
 
 /// Which of the frame's terrain draws: the camera's solid or translucent ones, or the shadow
-/// camera's.
+/// camera's. `SolidOpaque` and `SolidRest` split `Solid` for a pass with an opaque pipeline
+/// (`Pass::opaque`): its opaque quads where the renderer lists them apart (else none), then
+/// the others (else all of it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TerrainList {
     Solid,
+    SolidOpaque,
+    SolidRest,
     Translucent,
     ShadowSolid,
     ShadowTranslucent,
@@ -2081,10 +2111,15 @@ fn build_pass(
                 source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(m)),
             })
         };
-        let mut fragment = program.fragment;
-        packed::quantise_outputs(&mut fragment, &packed_outputs);
-        packed::bitcast_outputs(&mut fragment, &int_outputs);
-        let (vs, fs) = (module(program.vertex), module(fragment));
+        let quantised = |mut fragment: naga::Module| {
+            packed::quantise_outputs(&mut fragment, &packed_outputs);
+            packed::bitcast_outputs(&mut fragment, &int_outputs);
+            module(fragment)
+        };
+        let opaque_fs = (program.fragment_opaque)
+            .filter(|_| pack.gpu.split_solid && p.geometry_triangles == 0)
+            .map(&quantised);
+        let (vs, fs) = (module(program.vertex), quantised(program.fragment));
         let job = RenderJob {
             label: p.name.clone(),
             layout: pipeline_layout,
@@ -2161,14 +2196,16 @@ fn build_pass(
                 },
             )
         });
+        let opaque = opaque_fs.map(|fs| pack.render_pipeline(device, RenderJob { fs, ..job.clone() }));
         (
             layout,
             pack.render_pipeline(device, job),
             sky_parts,
             water_mask,
+            opaque,
         )
     });
-    let (layout, pipeline, sky_parts, water_mask) = match created {
+    let (layout, pipeline, sky_parts, water_mask, opaque) = match created {
         Ok(created) => created,
         Err(e) => {
             notes.push(format!("{}: skipped: {e}", p.name));
@@ -2209,6 +2246,7 @@ fn build_pass(
         pipeline: Pipeline::Render(pipeline),
         sky_parts,
         water_mask,
+        opaque,
         layout,
         samplers,
         writes,
@@ -2366,6 +2404,7 @@ fn build_compute(
         },
         sky_parts: None,
         water_mask: None,
+        opaque: None,
         layout,
         samplers,
         writes: Vec::new(),
@@ -4083,7 +4122,9 @@ impl PackPost {
     fn terrain_slot(&mut self, list: TerrainList, cutout: bool) -> &mut Option<Pass> {
         match list {
             TerrainList::Solid if cutout => &mut self.terrain_cutout,
-            TerrainList::Solid => &mut self.terrain,
+            TerrainList::Solid | TerrainList::SolidOpaque | TerrainList::SolidRest => {
+                &mut self.terrain
+            }
             TerrainList::Translucent => &mut self.water,
             TerrainList::ShadowSolid => &mut self.shadow_terrain,
             TerrainList::ShadowTranslucent => &mut self.shadow_water,
@@ -4134,7 +4175,17 @@ impl PackPost {
                 .as_ref()
                 .filter(|_| pass.geometry > 0)
                 .map(|indices| (pass.geometry, indices));
-            draw(&mut rp, list, &page, geometry);
+            // The opaque quads first, through the pipeline without the cutout test, so the GPU
+            // keeps its early depth test for them; then the rest through the program's own.
+            match pass.opaque.as_ref().and_then(|s| s.get()) {
+                Some(opaque) if list == TerrainList::Solid && !cutout && geometry.is_none() => {
+                    rp.set_pipeline(opaque);
+                    draw(&mut rp, TerrainList::SolidOpaque, &page, geometry);
+                    rp.set_pipeline(pass.render());
+                    draw(&mut rp, TerrainList::SolidRest, &page, geometry);
+                }
+                _ => draw(&mut rp, list, &page, geometry),
+            }
         }
         if !pass.group.shadow() {
             self.mips_valid &= !pass.written;

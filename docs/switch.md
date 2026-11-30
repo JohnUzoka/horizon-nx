@@ -96,6 +96,18 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
   folder as `pack_atlas.png`, with the table terrain reads it by as `pack_atlas.txt` (one line
   per sprite layer: its corner and side in atlas pixels); `HORIZON_PACK_ATLAS=grid` gives flat
   draws, where a device has them, the same grid instead of the stitched atlas.
+- **Shader packs: command memory and early depth.** wgpu-core gives each render pass its own
+  backend command buffers, so a classic pack's frame records about 50 of them, each holding a
+  64 KiB command chunk until its fence. With 64 chunks pooled, 0.3.1 made and destroyed 7.5 chunks
+  a frame with RAY_TRACING_POTATO (5-8 ms of `block_create` and `block_destroy` per frame in
+  `deko3d::timing`); the bridge now keeps up to 256 (16 MiB), `WGPU_DEKO3D_CHUNK_POOL=N` in
+  `env.txt` sets another limit. A pack drawing terrain with `gbuffers_terrain` alone (both
+  parts in one pass, each quad with its part's alpha test) draws the opaque quads, listed apart
+  as Horizon's own terrain is here, through a variant of the program without the cutout test, so
+  they keep the early depth test the `discard` costs the rest (`HORIZON_SHADER_PACK_WITHOUT=opaque-split`
+  turns it off; `HORIZON_TERRAIN_AB=0,4` alternates it with one pass in a run).
+  `HORIZON_GPU_PASSES=on` (or `detail`) times the GPU passes from the start, as
+  `horizon-ctl gpu-passes` does, and logs the medians of Horizon's and the pack's every 300 frames.
 - **Fifo only.** Both renderers present with Fifo. Mailbox (swap interval 0) was tried on deko3d:
   25.7 FPS over 2 runs against Fifo's 26.0, with a one-second hitch in one run.
 

@@ -11821,7 +11821,9 @@ impl Renderer {
                         Some(flat) => {
                             let [shadow, shadow_translucent] = flat.shadow_calls;
                             let calls = match list {
-                                L::Solid => &flat.calls[..flat.solid_calls],
+                                L::Solid | L::SolidRest => &flat.calls[..flat.solid_calls],
+                                // Flat draws don't list opaque quads apart.
+                                L::SolidOpaque => &[],
                                 L::Translucent => flat.translucent_calls(),
                                 L::ShadowSolid => &flat.calls[shadow..shadow_translucent],
                                 L::ShadowTranslucent => flat.shadow_translucent_calls(),
@@ -11855,15 +11857,36 @@ impl Renderer {
                         None => {
                             rp.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                             rp.set_vertex_buffer(1, self.instances.slice(..));
-                            let (first, count) = match list {
-                                L::Solid => (0, solid_draws),
-                                L::Translucent => (solid_draws, translucent_draws),
-                                L::ShadowSolid => (shadow_first, shadow_solid),
-                                L::ShadowTranslucent => {
-                                    (shadow_first + shadow_solid, shadow_translucent)
+                            // Opaque quads draw `[..opaque_end]` and phase 2's
+                            // `[phase1_draws..phase2_cutout]` where `split_solid` lists them apart.
+                            let (opaque, cutout) = (opaque_end as u32, cutout_start as u32);
+                            let ranges: [(u32, u32); 2] = match list {
+                                L::Solid => [(0, solid_draws), (0, 0)],
+                                L::SolidOpaque if split_solid => {
+                                    [(0, opaque), (phase1_draws, phase2_cutout)]
                                 }
+                                L::SolidOpaque => [(0, 0), (0, 0)],
+                                L::SolidRest if split_solid => {
+                                    [(cutout, phase1_draws), (phase2_cutout, solid_draws)]
+                                }
+                                L::SolidRest => [(0, solid_draws), (0, 0)],
+                                L::Translucent => {
+                                    [(solid_draws, solid_draws + translucent_draws), (0, 0)]
+                                }
+                                L::ShadowSolid => {
+                                    [(shadow_first, shadow_first + shadow_solid), (0, 0)]
+                                }
+                                L::ShadowTranslucent => [
+                                    (
+                                        shadow_first + shadow_solid,
+                                        shadow_first + shadow_solid + shadow_translucent,
+                                    ),
+                                    (0, 0),
+                                ],
                             };
-                            self.draw_sections(rp, &self.indirect, 0, first, count);
+                            for (start, end) in ranges.into_iter().filter(|r| r.1 > r.0) {
+                                self.draw_sections(rp, &self.indirect, 0, start, end - start);
+                            }
                         }
                     }
                 };
