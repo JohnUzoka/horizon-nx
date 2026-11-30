@@ -599,6 +599,28 @@ pub fn pack_projection(fov_degrees: f32, aspect: f32, far: f32) -> (Mat4, Mat4) 
     (m, invert_generic(m))
 }
 
+/// `gbufferModelView` and `gbufferProjection`, each with its inverse, for a render size of
+/// `size` pixels.
+pub fn camera(frame: &Frame, size: [u32; 2]) -> ((Mat4, Mat4), (Mat4, Mat4)) {
+    let aspect = size[0] as f32 / size[1].max(1) as f32;
+    // Packs take gbufferProjection for a plain perspective (they invert only its perspective
+    // terms): the view bob and the nausea spin belong to the model-view, as GL drew them.
+    // Vanilla's view rotation to the last bit (Iris 1.11.7's gbufferModelView and its inverse
+    // match it bit for bit in our probes): fragments on a texel boundary of the shadow map
+    // then read the same texel as in Iris (#8464).
+    let (rotation, rotation_inverse) = crate::camera::view_rotation_matrix(frame.yaw, frame.pitch);
+    let view = if frame.bob == Mat4::IDENTITY && frame.spin == Mat4::IDENTITY {
+        (rotation, rotation_inverse)
+    } else {
+        let view = frame.bob * frame.spin * rotation;
+        (view, view.inverse())
+    };
+    (
+        view,
+        pack_projection(frame.fov_degrees, aspect, frame.depth_far),
+    )
+}
+
 /// JOML's `Matrix4f.invert()` of a matrix with no known shape (`invertGeneric`), operation by
 /// operation (JOML's `Math.fma` without `joml.useMathFma` is a product and a sum).
 fn invert_generic(m: Mat4) -> Mat4 {
@@ -801,21 +823,7 @@ impl FrameUniforms {
             (None, None) => measured,
         };
         let aspect = size[0] as f32 / size[1].max(1) as f32;
-        // Packs take gbufferProjection for a plain perspective (they invert only its perspective
-        // terms): the view bob and the nausea spin belong to the model-view, as GL drew them.
-        // Vanilla's view rotation to the last bit (Iris 1.11.7's gbufferModelView and its inverse
-        // match it bit for bit in our probes): fragments on a texel boundary of the shadow map
-        // then read the same texel as in Iris (#8464).
-        let (rotation, rotation_inverse) =
-            crate::camera::view_rotation_matrix(frame.yaw, frame.pitch);
-        let (view, view_inverse) = if frame.bob == Mat4::IDENTITY && frame.spin == Mat4::IDENTITY {
-            (rotation, rotation_inverse)
-        } else {
-            let view = frame.bob * frame.spin * rotation;
-            (view, view.inverse())
-        };
-        let (projection, projection_inverse) =
-            pack_projection(frame.fov_degrees, aspect, frame.depth_far);
+        let ((view, view_inverse), (projection, projection_inverse)) = camera(frame, size);
         let camera = frame.camera.as_vec3();
         let first_frame = self.previous.is_none();
         let (previous_exact, previous_view, previous_projection) =

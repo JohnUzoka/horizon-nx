@@ -108,6 +108,18 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
   turns it off; `HORIZON_TERRAIN_AB=0,4` alternates it with one pass in a run).
   `HORIZON_GPU_PASSES=on` (or `detail`) times the GPU passes from the start, as
   `horizon-ctl gpu-passes` does, and logs the medians of Horizon's and the pack's every 300 frames.
+- **Shader packs: occlusion culling.** Where a pack draws the terrain, Horizon's own terrain draw
+  (whose depth the world pass's occlusion test reads) is skipped, so until now every section in
+  the frustum drew (about 1,360 draws and 390k triangles facing a forest with RAY_TRACING_POTATO,
+  against some 8k triangles drawn by vanilla's culled frame). Now the pack's terrain pass draws
+  the sections the last test saw, the boxes of the rest are drawn in a depth-only pass against
+  the pack's own depth (in its matrices, GL's layout, grown by two pixels for a pack's jitter),
+  and the pass draws again the sections they found in sight. The picture is the same: a section
+  is left out only where every fragment of its box, a block larger than its geometry, fails the
+  depth test the pack's terrain makes. Packs whose terrain programs bind images or storage
+  buffers (which take writes from hidden fragments) draw all of it, as do flat draws (desktop);
+  the log says which at the first pack frame (`shader pack terrain: culled by occlusion` or
+  `not culled by occlusion (why)`). `HORIZON_SHADER_PACK_WITHOUT=occlusion` turns it off.
 - **Fifo only.** Both renderers present with Fifo. Mailbox (swap interval 0) was tried on deko3d:
   25.7 FPS over 2 runs against Fifo's 26.0, with a one-second hitch in one run.
 

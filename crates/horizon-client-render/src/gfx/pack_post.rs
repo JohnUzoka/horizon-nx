@@ -401,6 +401,13 @@ struct Gpu {
     split_solid: bool,
 }
 
+/// Whether `HORIZON_SHADER_PACK_WITHOUT` (names, comma separated) names `what`: a fallback to
+/// try on a device that has it all (`Gpu::of`), or one of the renderer's savings to leave out
+/// for an A/B check (`occlusion`: solid terrain culled by occlusion, gfx.rs).
+pub(super) fn without(what: &str) -> bool {
+    std::env::var("HORIZON_SHADER_PACK_WITHOUT").is_ok_and(|w| w.split(',').any(|w| w.trim() == what))
+}
+
 impl Gpu {
     fn of(adapter: &wgpu::Adapter, features: wgpu::Features) -> Self {
         use wgpu::DownlevelFlags as D;
@@ -718,6 +725,8 @@ pub struct PackPost {
     lines: Option<Pass>,
     line_draw: Option<Lines>,
     cloud_draw: Option<Clouds>,
+    /// This frame's occlusion test of solid terrain (`set_occlusion`).
+    occlusion: Option<super::cull::PackTest>,
     /// The pack draws the clouds (`gbuffers_clouds` or its fallback), even with a program that
     /// writes nothing (a pack drawing its own clouds discards vanilla's), or `clouds=off`: the
     /// game's clouds are not drawn.
@@ -1259,12 +1268,17 @@ fn attach(
 /// Which of the frame's terrain draws: the camera's solid or translucent ones, or the shadow
 /// camera's. `SolidOpaque` and `SolidRest` split `Solid` for a pass with an opaque pipeline
 /// (`Pass::opaque`): its opaque quads where the renderer lists them apart (else none), then
-/// the others (else all of it).
+/// the others (else all of it). Under occlusion culling (`PackPost::set_occlusion`) the solid
+/// lists are phase 1's draws, and `*Phase2` the same lists' draws that phase 2 draws once the
+/// test has run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TerrainList {
     Solid,
     SolidOpaque,
     SolidRest,
+    SolidPhase2,
+    SolidOpaquePhase2,
+    SolidRestPhase2,
     Translucent,
     ShadowSolid,
     ShadowTranslucent,
@@ -1274,6 +1288,26 @@ impl TerrainList {
     fn translucent(self) -> bool {
         matches!(self, Self::Translucent | Self::ShadowTranslucent)
     }
+
+    /// A solid list's phase 2 draws.
+    fn phase2(self) -> Self {
+        match self {
+            Self::Solid => Self::SolidPhase2,
+            Self::SolidOpaque => Self::SolidOpaquePhase2,
+            Self::SolidRest => Self::SolidRestPhase2,
+            other => other,
+        }
+    }
+}
+
+/// What a solid terrain pass draws under occlusion culling (`PackPost::draw_terrain`).
+enum Phases {
+    /// Its lists as they are: all of the terrain without culling (and translucent terrain).
+    First,
+    /// Phase 1, then this test against its depth in a pass of its own, then phase 2.
+    Test(super::cull::PackTest),
+    /// Both phases, an earlier part having run the test.
+    Both,
 }
 
 /// Draws the game's terrain of one list into a pass; calls its third argument with each arena
@@ -3462,6 +3496,7 @@ impl PackPost {
             cloud_draw: None,
             lines,
             line_draw: None,
+            occlusion: None,
             hides_clouds,
             hides_sky,
             hides_celestial,
@@ -4112,9 +4147,15 @@ impl PackPost {
         list: TerrainList,
         draw: &mut TerrainDraw<'_>,
     ) {
-        self.draw_terrain_part(device, queue, encoder, size, list, false, draw);
+        // Solid terrain culled by occlusion (`set_occlusion`): the first part to draw tests the
+        // boxes against its phase 1, the part after it draws both phases.
+        let mut phases = match self.occlusion.take() {
+            Some(test) if list == TerrainList::Solid => Phases::Test(test),
+            _ => Phases::First,
+        };
+        self.draw_terrain_part(device, queue, encoder, size, list, false, draw, &mut phases);
         if list == TerrainList::Solid {
-            self.draw_terrain_part(device, queue, encoder, size, list, true, draw);
+            self.draw_terrain_part(device, queue, encoder, size, list, true, draw, &mut phases);
         }
     }
 
@@ -4122,9 +4163,12 @@ impl PackPost {
     fn terrain_slot(&mut self, list: TerrainList, cutout: bool) -> &mut Option<Pass> {
         match list {
             TerrainList::Solid if cutout => &mut self.terrain_cutout,
-            TerrainList::Solid | TerrainList::SolidOpaque | TerrainList::SolidRest => {
-                &mut self.terrain
-            }
+            TerrainList::Solid
+            | TerrainList::SolidOpaque
+            | TerrainList::SolidRest
+            | TerrainList::SolidPhase2
+            | TerrainList::SolidOpaquePhase2
+            | TerrainList::SolidRestPhase2 => &mut self.terrain,
             TerrainList::Translucent => &mut self.water,
             TerrainList::ShadowSolid => &mut self.shadow_terrain,
             TerrainList::ShadowTranslucent => &mut self.shadow_water,
@@ -4141,56 +4185,105 @@ impl PackPost {
         list: TerrainList,
         cutout: bool,
         draw: &mut TerrainDraw<'_>,
+        phases: &mut Phases,
     ) {
         let Some(mut pass) = self.terrain_slot(list, cutout).take() else {
             return;
         };
-        let translucent = list.translucent();
         let group = self.bind(device, queue, encoder, &mut pass, size);
         {
             let mut rp = self.begin(encoder, &pass);
-            rp.set_pipeline(pass.render());
-            rp.set_bind_group(0, &group, &[]);
-            if pass.buffers
-                && let Some(g) = &self.buffers.group
-            {
-                rp.set_bind_group(4, g, &[]);
+            self.draw_terrain_lists(&mut rp, &pass, &group, list, cutout, false, draw);
+            if matches!(phases, Phases::Both) {
+                self.draw_terrain_lists(&mut rp, &pass, &group, list, cutout, true, draw);
             }
-            if pass.draw {
-                let stage = if translucent {
-                    "TERRAIN_TRANSLUCENT"
-                } else {
-                    "TERRAIN_SOLID"
-                };
-                self.draws.bind(&mut rp, stage);
-            }
-            let (groups, ids) = (&self.page_groups, pass.ids);
-            let page = |rp: &mut wgpu::RenderPass<'_>, page: u32| {
-                if let Some((_, _, group)) = groups.get(&page).filter(|_| ids) {
-                    rp.set_bind_group(3, group, &[]);
-                }
-            };
-            let geometry = self
-                .indices
-                .as_ref()
-                .filter(|_| pass.geometry > 0)
-                .map(|indices| (pass.geometry, indices));
-            // The opaque quads first, through the pipeline without the cutout test, so the GPU
-            // keeps its early depth test for them; then the rest through the program's own.
-            match pass.opaque.as_ref().and_then(|s| s.get()) {
-                Some(opaque) if list == TerrainList::Solid && !cutout && geometry.is_none() => {
-                    rp.set_pipeline(opaque);
-                    draw(&mut rp, TerrainList::SolidOpaque, &page, geometry);
-                    rp.set_pipeline(pass.render());
-                    draw(&mut rp, TerrainList::SolidRest, &page, geometry);
-                }
-                _ => draw(&mut rp, list, &page, geometry),
-            }
+        }
+        if matches!(phases, Phases::Test(_))
+            && let Phases::Test(test) = std::mem::replace(phases, Phases::Both)
+        {
+            self.occlusion_test(encoder, &test);
+            let mut rp = self.begin(encoder, &pass);
+            self.draw_terrain_lists(&mut rp, &pass, &group, list, cutout, true, draw);
         }
         if !pass.group.shadow() {
             self.mips_valid &= !pass.written;
         }
         *self.terrain_slot(list, cutout) = Some(pass);
+    }
+
+    /// `list`'s draws (`phase2`: those occlusion culling's phase 2 draws) in `rp`, with `pass`'s
+    /// program bound with `group`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_terrain_lists(
+        &self,
+        rp: &mut wgpu::RenderPass<'_>,
+        pass: &Pass,
+        group: &wgpu::BindGroup,
+        list: TerrainList,
+        cutout: bool,
+        phase2: bool,
+        draw: &mut TerrainDraw<'_>,
+    ) {
+        rp.set_pipeline(pass.render());
+        rp.set_bind_group(0, group, &[]);
+        if pass.buffers
+            && let Some(g) = &self.buffers.group
+        {
+            rp.set_bind_group(4, g, &[]);
+        }
+        if pass.draw {
+            let stage = if list.translucent() {
+                "TERRAIN_TRANSLUCENT"
+            } else {
+                "TERRAIN_SOLID"
+            };
+            self.draws.bind(rp, stage);
+        }
+        let (groups, ids) = (&self.page_groups, pass.ids);
+        let page = |rp: &mut wgpu::RenderPass<'_>, page: u32| {
+            if let Some((_, _, group)) = groups.get(&page).filter(|_| ids) {
+                rp.set_bind_group(3, group, &[]);
+            }
+        };
+        let geometry = self
+            .indices
+            .as_ref()
+            .filter(|_| pass.geometry > 0)
+            .map(|indices| (pass.geometry, indices));
+        let phase = |list: TerrainList| if phase2 { list.phase2() } else { list };
+        // The opaque quads first, through the pipeline without the cutout test, so the GPU
+        // keeps its early depth test for them; then the rest through the program's own.
+        match pass.opaque.as_ref().and_then(|s| s.get()) {
+            Some(opaque) if list == TerrainList::Solid && !cutout && geometry.is_none() => {
+                rp.set_pipeline(opaque);
+                draw(&mut *rp, phase(TerrainList::SolidOpaque), &page, geometry);
+                rp.set_pipeline(pass.render());
+                draw(&mut *rp, phase(TerrainList::SolidRest), &page, geometry);
+            }
+            _ => draw(rp, phase(list), &page, geometry),
+        }
+    }
+
+    /// Solid terrain's occlusion test (`set_occlusion`): its boxes against the depth phase 1
+    /// left, in a pass of their own.
+    fn occlusion_test(&mut self, encoder: &mut wgpu::CommandEncoder, test: &super::cull::PackTest) {
+        let depth = &self.targets.as_ref().expect("resized").depth;
+        let timestamp_writes = self.timing.as_mut().and_then(|t| t.writes("occlusion test"));
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Shader pack occlusion test"),
+            color_attachments: &[],
+            timestamp_writes,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        test.draw(&mut rp);
     }
 
     /// The sky's parts in vanilla's order, each with the program that draws it; one render pass
@@ -4746,6 +4839,25 @@ impl PackPost {
     /// The clouds to draw this frame (`None`: none).
     pub fn set_clouds(&mut self, clouds: Option<Clouds>) {
         self.cloud_draw = clouds.filter(|c| c.quads > 0);
+    }
+
+    /// Solid terrain's occlusion test this frame (`None`: its lists are all of it). The first
+    /// solid terrain pass draws phase 1, the test runs against the depth it leaves, then phase
+    /// 2 draws (`TerrainList::phase2`).
+    pub fn set_occlusion(&mut self, test: Option<super::cull::PackTest>) {
+        self.occlusion = test;
+    }
+
+    /// Whether solid terrain may be culled by occlusion: a section whose fragments would all
+    /// fail the depth test must leave nothing behind. Images and storage buffers take writes
+    /// from such fragments where the depth test runs after the fragment shader, and from every
+    /// vertex, and a geometry stage draws from storage: a pack whose terrain programs bind
+    /// any of them draws all of its terrain.
+    pub fn terrain_occludable(&self) -> bool {
+        [&self.terrain, &self.terrain_cutout]
+            .into_iter()
+            .flatten()
+            .all(|p| p.images.is_empty() && !p.buffers && p.geometry == 0)
     }
 
     /// Translucent terrain, then the entity parts drawn after deferred.

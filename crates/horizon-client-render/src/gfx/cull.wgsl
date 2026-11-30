@@ -5,6 +5,13 @@ struct Params {
     stamp: u32,
     // Boxes covering more than this share of the screen count as seen.
     big: f32,
+    // A shader pack's test (`vs_box_pack`): its boxes grow by this much per unit of view depth
+    // (two pixels' worth), for the pack's own jitter of its terrain.
+    pixel: f32,
+    // The pack's gbufferProjection * gbufferModelView, then the y flip and the depth range
+    // its translated vertex stages apply: positions in the pack's depth's layout, GL window
+    // depth from 0 near.
+    pack_view_proj: mat4x4<f32>,
 }
 // The leading member of terrain.wgsl's Globals.
 struct Globals {
@@ -72,10 +79,33 @@ fn corner(origin: vec3<f32>, low: vec3<f32>, high: vec3<f32>, c: u32) -> vec3<f3
 // which is only nearer.
 @vertex
 fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box {
+    return box_vertex(v, t, globals.view_proj, 1.0, 1.0, 0.0);
+}
+
+// The same box against a shader pack's depth (gfx/pack_post.rs), drawn in a pass of its own
+// with its faces' winding turned by the flip: in the pack's matrices, which its terrain's
+// vertex stages draw with, grown by `params.pixel` per unit of view depth.
+@vertex
+fn vs_box_pack(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box {
+    return box_vertex(v, t, params.pack_view_proj, -1.0, 0.0, params.pixel);
+}
+
+// Test `t`'s box's vertex `v` through `view_proj`. A box that counts as seen untested draws a
+// small triangle at `nearest` depth instead, its y times `flip` to keep its winding front
+// facing. `grow`: the box's growth per unit of its farthest corner's view depth (`w`).
+fn box_vertex(v: u32, t: u32, view_proj: mat4x4<f32>, flip: f32, nearest: f32, grow: f32) -> Box {
     let test = tests[t];
     let origin = origins[test.data.x].xyz;
-    let low = test.low.xyz;
-    let high = test.high.xyz;
+    var low = test.low.xyz;
+    var high = test.high.xyz;
+    if grow > 0.0 {
+        var far = 0.0;
+        for (var c = 0u; c < 8u; c++) {
+            far = max(far, (view_proj * vec4(corner(origin, low, high, c), 1.0)).w);
+        }
+        low -= vec3(grow * far);
+        high += vec3(grow * far);
+    }
     var out: Box;
     out.test = t;
     // The box's screen rectangle, from the corners in front of the camera.
@@ -83,7 +113,7 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
     var hi = vec2(-1e30);
     var behind = false;
     for (var c = 0u; c < 8u; c++) {
-        let p = globals.view_proj * vec4(corner(origin, low, high, c), 1.0);
+        let p = view_proj * vec4(corner(origin, low, high, c), 1.0);
         behind = behind || p.w <= 0.0;
         let q = p.xy / max(p.w, 1e-6);
         lo = min(lo, q);
@@ -93,19 +123,19 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
     // A box within a block of the camera may cross the near plane, which
     // clips its front faces away, and a box over a large part of the screen
     // is nearly always in sight and costly to test: both count as seen,
-    // through a small triangle in the top left corner at the nearest depth.
+    // through a small triangle in a corner of the screen at the nearest depth.
     let near = all(origin < vec3(1.0) - low) && all(origin > vec3(-1.0) - high);
     if near || (!behind && size.x * size.y > params.big * 4.0) {
-        var p = vec2(-1.0, 1.0);
+        var p = vec2(-1.0, flip);
         if v == 1u {
-            p.y -= 0.05;
+            p.y -= 0.05 * flip;
         } else if v == 2u {
             p.x += 0.05;
         }
-        out.position = select(vec4(0.0, 0.0, 0.0, 1.0), vec4(p, 1.0, 1.0), v < 3u);
+        out.position = select(vec4(0.0, 0.0, 0.0, 1.0), vec4(p, nearest, 1.0), v < 3u);
         return out;
     }
-    out.position = globals.view_proj * vec4(corner(origin, low, high, box_triangle_corner(v)), 1.0);
+    out.position = view_proj * vec4(corner(origin, low, high, box_triangle_corner(v)), 1.0);
     return out;
 }
 

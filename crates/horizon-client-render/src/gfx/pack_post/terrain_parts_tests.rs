@@ -63,19 +63,23 @@ fn strips_of(
     programs: Vec<(String, String)>,
     alphas: [u8; 4],
 ) -> Option<([Option<[u8; 3]>; 3], Option<Vec<String>>)> {
-    strips_drawn(programs, alphas, None)
+    strips_drawn(programs, alphas, None, None)
 }
 
 /// Vertices of the strips (six a strip) the renderer lists as opaque quads, then as the rest.
 type Split = (std::ops::Range<u32>, std::ops::Range<u32>);
 
 /// `strips_of`, where with `split` the renderer lists solid terrain's opaque quads apart
-/// (`Gpu::split_solid`) as those vertices; the pack must then ask for the two lists.
+/// (`Gpu::split_solid`) as those vertices; the pack must then ask for the two lists. With
+/// `culled`, solid terrain is culled by occlusion (`PackPost::set_occlusion`): its lists' first
+/// strip is phase 1's, the rest phase 2's, and the lists asked for go into `culled` in order.
+/// `None` without a GPU, or with `culled` where the device has no forced early depth test.
 #[allow(clippy::type_complexity)]
 fn strips_drawn(
     programs: Vec<(String, String)>,
     alphas: [u8; 4],
     split: Option<Split>,
+    culled: Option<&std::cell::RefCell<Vec<TerrainList>>>,
 ) -> Option<([Option<[u8; 3]>; 3], Option<Vec<String>>)> {
     let Some(gpu) = Gpu::new() else {
         eprintln!("TERRAIN_PARTS_NO_ADAPTER");
@@ -164,19 +168,90 @@ fn strips_drawn(
     let undrawn = (!post.has_terrain()).then(|| post.notes.clone());
     let hud = HudBatch::scratch(SIZE);
     let frame = fixture_frame(&hud);
+    // Occlusion culling's test of one box, which only has to run between the phases.
+    let cull = match culled {
+        Some(_) => {
+            let Some(mut cull) = super::super::cull::Cull::new(
+                &gpu.device,
+                T::Rgba8Unorm,
+                super::super::cull::DepthTest::Early,
+            ) else {
+                eprintln!("TERRAIN_PARTS_NO_EARLY_DEPTH_TEST");
+                return None;
+            };
+            cull.begin(&gpu.device);
+            let test = cull
+                .deferred(0, 0, 1, 6, super::super::cull::SECTION_BOX)
+                .expect("a test");
+            cull.place(test, 0, 0, 1);
+            let mut uploads = super::super::upload::Uploads::new(&gpu.device);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let origins = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Terrain parts fixture origins"),
+                contents: bytemuck::cast_slice(&[0f32, 0.0, 64.0, 0.0]),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let globals = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Terrain parts fixture globals"),
+                contents: bytemuck::cast_slice(&glam::Mat4::IDENTITY.to_cols_array()),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let view = super::super::cull::PackView::new(
+                glam::Mat4::IDENTITY,
+                glam::Mat4::IDENTITY,
+                SIZE[1],
+            );
+            let phase2 = [[6, 0, 0, 0, 0]];
+            cull.upload(
+                &gpu.device,
+                &mut uploads,
+                &mut encoder,
+                &phase2,
+                &origins,
+                &globals,
+                Some(view),
+            );
+            uploads.finish(&encoder);
+            gpu.queue.submit([encoder.finish()]);
+            post.set_occlusion(Some(cull.pack_test().expect("a box to test")));
+            Some(cull)
+        }
+        None => None,
+    };
     let asked = std::cell::Cell::new(false);
     let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
+        let first = match list {
+            TerrainList::SolidPhase2
+            | TerrainList::SolidOpaquePhase2
+            | TerrainList::SolidRestPhase2 => false,
+            _ => true,
+        };
         let vertices = match (list, &split) {
-            (TerrainList::Solid, _) => 0..18,
-            (TerrainList::SolidOpaque, Some((opaque, _))) => opaque.clone(),
-            (TerrainList::SolidRest, Some((_, rest))) => rest.clone(),
+            (TerrainList::Solid | TerrainList::SolidPhase2, _) => 0..18,
+            (TerrainList::SolidOpaque | TerrainList::SolidOpaquePhase2, Some((opaque, _))) => {
+                opaque.clone()
+            }
+            (TerrainList::SolidRest | TerrainList::SolidRestPhase2, Some((_, rest))) => {
+                rest.clone()
+            }
             _ => return,
         };
         asked.set(asked.get() || list == TerrainList::SolidOpaque);
+        let vertices = match culled {
+            Some(lists) => {
+                lists.borrow_mut().push(list);
+                let phase = if first { 0..6 } else { 6..18 };
+                vertices.start.max(phase.start)..vertices.end.min(phase.end)
+            }
+            None => vertices,
+        };
+        if vertices.is_empty() {
+            return;
+        }
         rp.set_vertex_buffer(0, buffer.slice(..));
         rp.draw(vertices, 0..1);
     });
-    assert_eq!(asked.get(), split.is_some(), "the opaque list asked for");
+    drop(cull);
     // Every pixel of each strip (columns 0-4, 6-9 and 11-15; 5 and 10 straddle two strips).
     let colour = |x: usize, y: usize| {
         let [r, g, b, _] = pixels[y * SIZE[0] as usize + x];
@@ -349,14 +424,57 @@ fn cutout_terrain_keeps_alphas_above_0_5_and_solid_terrain_keeps_all() {
 fn one_pass_terrain_draws_opaque_quads_without_the_cutout_test() {
     let _gpu = crate::gfx::test_gpu::lock();
     let files = || program("gbuffers_terrain", RED, 0.05).to_vec();
-    let Some((one_pass, _)) = strips_drawn(files(), [255; 4], None) else {
+    let Some((one_pass, _)) = strips_drawn(files(), [255; 4], None, None) else {
         return;
     };
     assert_eq!(one_pass, [Some(RED), None, Some(RED)]);
-    let split = strips_drawn(files(), [255; 4], Some((0..6, 6..18)));
+    let split = strips_drawn(files(), [255; 4], Some((0..6, 6..18)), None);
     assert_eq!(split.map(|s| s.0), Some(one_pass));
-    let wrong = strips_drawn(files(), [255; 4], Some((0..12, 12..18)));
+    let wrong = strips_drawn(files(), [255; 4], Some((0..12, 12..18)), None);
     assert_eq!(wrong.map(|s| s.0), Some([Some(RED); 3]));
+}
+
+/// Under occlusion culling (`PackPost::set_occlusion`, the Switch) solid terrain's pass draws
+/// phase 1's lists, ends for the test, and draws phase 2's lists in a pass of its own: the
+/// picture without culling, through each pipeline as without it. Of a pack's two parts the
+/// first runs the test between its phases and the second draws both in one pass.
+#[test]
+fn occlusion_culled_terrain_draws_phase_1_then_phase_2_as_one_picture() {
+    use TerrainList as L;
+    let _gpu = crate::gfx::test_gpu::lock();
+    let one_pass = || program("gbuffers_terrain", RED, 0.05).to_vec();
+    let two_parts = || {
+        [
+            program("gbuffers_terrain_solid", GREEN, 1.0),
+            program("gbuffers_terrain_cutout", BLUE, 1.0),
+        ]
+        .concat()
+    };
+    let cases: [(Vec<(String, String)>, Option<Split>, &[L]); 3] = [
+        (one_pass(), None, &[L::Solid, L::SolidPhase2]),
+        (
+            one_pass(),
+            Some((0..6, 6..18)),
+            &[
+                L::SolidOpaque,
+                L::SolidRest,
+                L::SolidOpaquePhase2,
+                L::SolidRestPhase2,
+            ],
+        ),
+        (two_parts(), None, &[L::Solid, L::SolidPhase2, L::Solid, L::SolidPhase2]),
+    ];
+    for (files, split, want) in cases {
+        let Some((whole, _)) = strips_drawn(files.clone(), [255; 4], split.clone(), None) else {
+            return;
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let Some((culled, _)) = strips_drawn(files, [255; 4], split.clone(), Some(&asked)) else {
+            return;
+        };
+        assert_eq!(culled, whole, "split {split:?}");
+        assert_eq!(asked.into_inner(), want, "split {split:?}");
+    }
 }
 
 /// `alphaTestRef` in the same probes: 0 for solid terrain and 0.5 for cutout terrain, through

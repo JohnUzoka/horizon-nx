@@ -1679,6 +1679,11 @@ pub struct Renderer {
     /// counts reach a multi-draw's entries (Vulkan, Metal).
     cull: Option<cull::Cull>,
     cull_on: bool,
+    /// Occlusion culling also while a shader pack draws the terrain, tested against the pack's
+    /// depth (`cull::PackTest`); `HORIZON_SHADER_PACK_WITHOUT=occlusion` turns it off.
+    pack_occlusion: bool,
+    /// Whether pack frames cull their terrain by occlusion, or why not, as last logged.
+    pack_occlusion_logged: Option<&'static str>,
     /// Solid quads facing away from the eye are left out (`mesher::Sides`).
     sides_on: bool,
     /// The near solid sections culled and drawn on the GPU (`gpu_culling`): its pass,
@@ -4758,6 +4763,8 @@ impl Renderer {
             world_held: false,
             packed_on: packed_wanted(),
             cull_on: cull.is_some(),
+            pack_occlusion: !pack_post::without("occlusion"),
+            pack_occlusion_logged: None,
             sides_on: true,
             gpu_culling: None,
             gpu_culling_offer,
@@ -5407,6 +5414,26 @@ impl Renderer {
         }
         self.cull_on = on;
         Ok(())
+    }
+    /// Why a shader pack's terrain is not culled by occlusion (`cull::PackTest`), `None` where
+    /// it may be. Its test runs in a pass of its own before the shader (the early depth test
+    /// forced), over the section draws (flat draws' phase 2 calls are copied for Horizon's
+    /// own pass), for terrain programs that leave nothing behind but their buffers and depth.
+    fn pack_occlusion_off(&self) -> Option<&'static str> {
+        if !self.pack_occlusion {
+            return Some("HORIZON_SHADER_PACK_WITHOUT=occlusion");
+        }
+        if !self.cull.as_ref().is_some_and(|c| c.early()) {
+            return Some("no forced early depth test for it here");
+        }
+        if self.pack_terrain_flat {
+            return Some("flat draws");
+        }
+        let post = self.pack_post.as_ref().and_then(|p| p.1.as_ref());
+        if !post.is_some_and(|p| p.terrain_occludable()) {
+            return Some("its terrain programs bind images or storage buffers");
+        }
+        None
     }
     /// Of the boxes occlusion culling's last test read back drew, how many
     /// it did not see and how many it drew, and the share of solid indices
@@ -8879,8 +8906,20 @@ impl Renderer {
         // Occlusion culling leaves the sections its last result did not see
         // to phase 2, after the others, with instance counts of 0. Whether
         // the frame has draws enough goes by the last one's.
-        // A shader pack drawing terrain draws all of it: occlusion culling reads the depth of
-        // Horizon's own terrain draw.
+        // A shader pack drawing terrain skips Horizon's terrain draw, whose depth the world
+        // pass's test reads: its own terrain pass draws phase 1, the boxes are tested against the
+        // pack's depth in a pass of their own, then it draws phase 2 (`cull::PackTest`).
+        let pack_cull_off = pack_terrain.then(|| self.pack_occlusion_off()).flatten();
+        if pack_terrain {
+            let state = pack_cull_off.unwrap_or("");
+            if self.pack_occlusion_logged != Some(state) {
+                self.pack_occlusion_logged = Some(state);
+                match pack_cull_off {
+                    None => log::info!("shader pack terrain: culled by occlusion"),
+                    Some(why) => log::info!("shader pack terrain: not culled by occlusion ({why})"),
+                }
+            }
+        }
         let mut cull = self
             .cull
             .as_mut()
@@ -8888,7 +8927,7 @@ impl Renderer {
                 self.cull_on
                     && !msaa_on
                     && !frame.title
-                    && !pack_terrain
+                    && pack_cull_off.is_none()
                     && self.multi_draw
                     // Occlusion is found from the camera, not the mirror's eye.
                     && mirror.is_none()
@@ -10034,6 +10073,12 @@ impl Renderer {
             [self.config.width, self.config.height],
         );
         if culling && let Some(cull) = &mut self.cull {
+            // A pack's terrain is tested in its matrices, at its render size.
+            let pack = pack_terrain.then(|| {
+                let size = self.world_post.size().unwrap_or([1, 1]);
+                let ((view, _), (projection, _)) = pack_uniforms::camera(frame, size);
+                cull::PackView::new(projection, view, size[1])
+            });
             cull.upload(
                 &self.device,
                 &mut self.uploads,
@@ -10041,6 +10086,7 @@ impl Renderer {
                 &self.draws[phase1_draws as usize..solid_draws as usize],
                 &self.instances,
                 &self.globals,
+                pack,
             );
         }
         let flat_frame = match &mut self.flat {
@@ -11803,6 +11849,8 @@ impl Renderer {
                 );
             }
             let pages = &self.pack_pages;
+            // Phase 2's draws, under occlusion culling (`set_occlusion` below).
+            let phase2 = self.cull.as_ref().filter(|_| culling).map(|c| &c.phase2);
             let mut terrain =
                 |rp: &mut wgpu::RenderPass<'_>,
                  list: pack_post::TerrainList,
@@ -11822,8 +11870,12 @@ impl Renderer {
                             let [shadow, shadow_translucent] = flat.shadow_calls;
                             let calls = match list {
                                 L::Solid | L::SolidRest => &flat.calls[..flat.solid_calls],
-                                // Flat draws don't list opaque quads apart.
-                                L::SolidOpaque => &[],
+                                // Flat draws don't list opaque quads apart, and their pack
+                                // frames don't cull by occlusion (`pack_occlusion_off`).
+                                L::SolidOpaque
+                                | L::SolidPhase2
+                                | L::SolidOpaquePhase2
+                                | L::SolidRestPhase2 => &[],
                                 L::Translucent => flat.translucent_calls(),
                                 L::ShadowSolid => &flat.calls[shadow..shadow_translucent],
                                 L::ShadowTranslucent => flat.shadow_translucent_calls(),
@@ -11857,35 +11909,42 @@ impl Renderer {
                         None => {
                             rp.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                             rp.set_vertex_buffer(1, self.instances.slice(..));
-                            // Opaque quads draw `[..opaque_end]` and phase 2's
+                            // Phase 1's draws `[..phase1_draws]` from the frame's list (all of
+                            // the solid ones without culling), phase 2's `[phase1_draws..
+                            // solid_draws]` from culling's copy, whose instance counts its test
+                            // wrote. Opaque quads draw `[..opaque_end]` and phase 2's
                             // `[phase1_draws..phase2_cutout]` where `split_solid` lists them apart.
                             let (opaque, cutout) = (opaque_end as u32, cutout_start as u32);
-                            let ranges: [(u32, u32); 2] = match list {
-                                L::Solid => [(0, solid_draws), (0, 0)],
-                                L::SolidOpaque if split_solid => {
-                                    [(0, opaque), (phase1_draws, phase2_cutout)]
+                            let (start, end, from_phase2) = match list {
+                                L::Solid => (0, phase1_draws, false),
+                                L::SolidOpaque if split_solid => (0, opaque, false),
+                                L::SolidOpaque => (0, 0, false),
+                                L::SolidRest if split_solid => (cutout, phase1_draws, false),
+                                L::SolidRest => (0, phase1_draws, false),
+                                L::SolidPhase2 => (phase1_draws, solid_draws, true),
+                                L::SolidOpaquePhase2 if split_solid => {
+                                    (phase1_draws, phase2_cutout, true)
                                 }
-                                L::SolidOpaque => [(0, 0), (0, 0)],
-                                L::SolidRest if split_solid => {
-                                    [(cutout, phase1_draws), (phase2_cutout, solid_draws)]
+                                L::SolidOpaquePhase2 => (0, 0, true),
+                                L::SolidRestPhase2 if split_solid => {
+                                    (phase2_cutout, solid_draws, true)
                                 }
-                                L::SolidRest => [(0, solid_draws), (0, 0)],
-                                L::Translucent => {
-                                    [(solid_draws, solid_draws + translucent_draws), (0, 0)]
-                                }
-                                L::ShadowSolid => {
-                                    [(shadow_first, shadow_first + shadow_solid), (0, 0)]
-                                }
-                                L::ShadowTranslucent => [
-                                    (
-                                        shadow_first + shadow_solid,
-                                        shadow_first + shadow_solid + shadow_translucent,
-                                    ),
-                                    (0, 0),
-                                ],
+                                L::SolidRestPhase2 => (phase1_draws, solid_draws, true),
+                                L::Translucent => (solid_draws, solid_draws + translucent_draws, false),
+                                L::ShadowSolid => (shadow_first, shadow_first + shadow_solid, false),
+                                L::ShadowTranslucent => (
+                                    shadow_first + shadow_solid,
+                                    shadow_first + shadow_solid + shadow_translucent,
+                                    false,
+                                ),
                             };
-                            for (start, end) in ranges.into_iter().filter(|r| r.1 > r.0) {
-                                self.draw_sections(rp, &self.indirect, 0, start, end - start);
+                            let (indirect, base) = match (from_phase2, phase2) {
+                                (false, _) => (&self.indirect, 0),
+                                (true, Some(phase2)) => (phase2, phase1_draws),
+                                (true, None) => return,
+                            };
+                            if end > start {
+                                self.draw_sections(rp, indirect, base, start, end - start);
                             }
                         }
                     }
@@ -11901,6 +11960,12 @@ impl Renderer {
                 indices: self.indices.clone(),
                 quads: cloud_quads,
             }));
+            post.set_occlusion(
+                self.cull
+                    .as_ref()
+                    .filter(|_| culling && pack_draws_terrain)
+                    .and_then(|c| c.pack_test()),
+            );
             post.run(
                 &self.device,
                 &self.queue,

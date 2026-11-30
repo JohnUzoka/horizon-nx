@@ -108,7 +108,60 @@ const TEST_BYTES: u64 = std::mem::size_of::<Test>() as u64;
 struct Params {
     stamp: u32,
     big: f32,
-    pad: [u32; 2],
+    /// `PackView::pixel`, 0 without a pack's test.
+    pixel: f32,
+    pad: u32,
+    /// `PackView::view_proj`.
+    pack_view_proj: [[f32; 4]; 4],
+}
+
+/// Where a shader pack draws the terrain (`pack_post.rs`): the camera its boxes are tested
+/// with against the pack's depth.
+#[derive(Clone, Copy, Debug)]
+pub struct PackView {
+    /// The pack's `gbufferProjection * gbufferModelView`, then the y flip and the depth range
+    /// of its translated vertex stages (`horizon_shaders`' `gl_Position` fix-up): GL window
+    /// depth, 0 near, in GL rows.
+    pub view_proj: glam::Mat4,
+    /// How much a box grows per unit of view depth: two of the pack's pixels.
+    pub pixel: f32,
+}
+
+impl PackView {
+    /// For the pack's `gbufferProjection` and `gbufferModelView` and a render height of
+    /// `height` pixels.
+    pub fn new(projection: glam::Mat4, view: glam::Mat4, height: u32) -> Self {
+        // (x, y, z, w) to (x, -y, (z + w) / 2, w), as the vertex stages leave `gl_Position`.
+        let fix_up = glam::Mat4::from_cols(
+            glam::Vec4::new(1.0, 0.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, -1.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, 0.5, 0.0),
+            glam::Vec4::new(0.0, 0.0, 0.5, 1.0),
+        );
+        // A pixel spans 2 / (projection[1][1] * height) per unit of view depth, across as
+        // up (the projection's x scale is its y scale over the aspect).
+        let pixel = 2.0 / (projection.y_axis.y * height.max(1) as f32);
+        Self {
+            view_proj: fix_up * projection * view,
+            pixel: 2.0 * pixel,
+        }
+    }
+}
+
+/// A shader pack's test for this frame (`Cull::pack_test`): the boxes drawn in a depth-only
+/// pass over the pack's depth after phase 1, which `pack_post.rs` begins.
+pub struct PackTest {
+    pipeline: wgpu::RenderPipeline,
+    group: wgpu::BindGroup,
+    boxes: u32,
+}
+
+impl PackTest {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.draw(0..36, 0..self.boxes);
+    }
 }
 
 /// One frame's results on their way back.
@@ -141,14 +194,21 @@ pub enum DepthTest {
     InShader,
 }
 
-/// The Vulkan entry point: the depth test forced early, which naga cannot
-/// write for Metal (so it is not in `cull.wgsl`, which every backend takes).
+/// The Vulkan entry points: the depth test forced early, which naga cannot
+/// write for Metal (so they are not in `cull.wgsl`, which every backend takes).
+/// `fs_box_pack` for a shader pack's test, in a pass without colour targets.
 const EARLY_TEST: &str = "
 @fragment
 @early_depth_test(force)
 fn fs_box_early(in: Box) -> @location(0) vec4<f32> {
     see(in.test);
     return vec4(0.0);
+}
+
+@fragment
+@early_depth_test(force)
+fn fs_box_pack(in: Box) {
+    see(in.test);
 }
 ";
 
@@ -160,6 +220,8 @@ struct DepthGroup {
 
 pub struct Cull {
     pipeline: wgpu::RenderPipeline,
+    /// `pack_test`'s (`Early` only): depth only, in a shader pack's depth's layout.
+    pack_pipeline: Option<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     group: Option<Group>,
     depth_test: DepthTest,
@@ -416,6 +478,41 @@ impl Cull {
             multiview_mask: None,
             cache: None,
         });
+        // A shader pack's test (`Early`): its depth in GL's layout (0 near, so less or equal
+        // passes), its rows flipped and with them the boxes' winding, and no colour target.
+        let pack_pipeline = (depth_test == DepthTest::Early).then(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Section culling, shader pack"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_box_pack"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_box_pack"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
         let internal = pollster::block_on(internal.pop());
         if let Some(e) = internal.or(pollster::block_on(validation.pop())) {
             log::warn!("Horizon renderer: occlusion culling unavailable ({e})");
@@ -423,6 +520,7 @@ impl Cull {
         }
         Some(Self {
             pipeline,
+            pack_pipeline,
             layout,
             group: None,
             depth_test,
@@ -578,7 +676,9 @@ impl Cull {
 
     /// Stage this frame's inputs: phase 2's draws, with instance counts of 0,
     /// and the tests, which read the frame's camera-relative `origins` and
-    /// view projection (the start of `globals`).
+    /// view projection (the start of `globals`), or `pack`'s where a shader
+    /// pack draws the terrain (`pack_test`).
+    #[allow(clippy::too_many_arguments)]
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -587,6 +687,7 @@ impl Cull {
         phase2: &[[u32; 5]],
         origins: &wgpu::Buffer,
         globals: &wgpu::Buffer,
+        pack: Option<PackView>,
     ) {
         let draws = phase2.len() as u64;
         if draws > self.phase2_capacity {
@@ -630,7 +731,9 @@ impl Cull {
         let params = Params {
             stamp: self.stamp,
             big: BIG,
-            pad: [0; 2],
+            pixel: pack.map_or(0.0, |p| p.pixel),
+            pad: 0,
+            pack_view_proj: pack.map_or(glam::Mat4::IDENTITY, |p| p.view_proj).to_cols_array_2d(),
         };
         uploads.buffer(encoder, &self.params, 0, bytemuck::bytes_of(&params));
         if !self
@@ -654,6 +757,19 @@ impl Cull {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..36, 0..self.test_data.len() as u32);
+    }
+
+    /// The test for a shader pack that draws the terrain (`Early` only), after its phase 1 and
+    /// against its depth, in the matrices `upload` was given: `None` without boxes to test.
+    pub fn pack_test(&self) -> Option<PackTest> {
+        let (Some(pipeline), Some(Group { group, .. })) = (&self.pack_pipeline, &self.group) else {
+            return None;
+        };
+        (!self.test_data.is_empty()).then(|| PackTest {
+            pipeline: pipeline.clone(),
+            group: group.clone(),
+            boxes: self.test_data.len() as u32,
+        })
     }
 
     /// Lets the depth `bind_depth` bound go, before the window's is made again.
@@ -961,5 +1077,301 @@ mod tests {
             .is_none(),
             "the pass is sidelined where the device is short of storage buffers"
         );
+    }
+
+    /// A shader pack's terrain geometry, as its translated vertex stages place it (GL clip
+    /// space, then y flipped and depth from 0 near), shifted by `jitter` in clip units as a
+    /// pack's TAA shifts it; drawn with every face. `fs_seen` marks the boxes with a fragment
+    /// passing the pack's depth test (less or equal); without a fragment stage it draws depth.
+    const PACK_GEOMETRY: &str = "
+struct U { view_proj: mat4x4<f32>, jitter: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> boxes: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> seen: array<u32>;
+struct Out { @builtin(position) p: vec4<f32>, @location(0) @interpolate(flat) i: u32 }
+@vertex
+fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Out {
+    var table = array<u32, 36>(0u, 6u, 2u, 0u, 4u, 6u, 1u, 3u, 7u, 1u, 7u, 5u, 0u, 1u, 5u, 0u,
+        5u, 4u, 2u, 7u, 3u, 2u, 6u, 7u, 0u, 3u, 1u, 0u, 2u, 3u, 4u, 5u, 7u, 4u, 7u, 6u);
+    let c = table[v];
+    let low = boxes[2u * i].xyz;
+    let high = boxes[2u * i + 1u].xyz;
+    let pos = vec3(select(low.x, high.x, (c & 1u) != 0u), select(low.y, high.y, (c & 2u) != 0u),
+        select(low.z, high.z, (c & 4u) != 0u));
+    var p = u.view_proj * vec4(pos, 1.0);
+    p = vec4(p.xy + u.jitter.xy * p.w, p.zw);
+    var out: Out;
+    out.p = vec4(p.x, -p.y, (p.z + p.w) * 0.5, p.w);
+    out.i = i;
+    return out;
+}
+@fragment
+@early_depth_test(force)
+fn fs_seen(in: Out) {
+    seen[in.i] = 1u;
+}
+";
+
+    /// With a shader pack drawing the terrain, the boxes are tested against its depth in its
+    /// own matrices (`PackView`, `vs_box_pack`): a section any of whose geometry the pack's
+    /// terrain pass would draw a fragment of, with its TAA jitter up to a pixel either way, is
+    /// never left out, while those behind the walls are. The walls leave a slit and the top
+    /// right corner open, so a flip of rows or of the depth range would hide sections in sight.
+    #[test]
+    fn a_packs_test_never_leaves_out_a_section_in_its_sight() {
+        use wgpu::util::DeviceExt;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let needed =
+            wgpu::Features::SHADER_EARLY_DEPTH_TEST | wgpu::Features::INDIRECT_FIRST_INSTANCE;
+        if !adapter.features().contains(needed)
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
+        {
+            eprintln!("skipped: the adapter has no forced early depth test or fragment storage");
+            return;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: needed,
+            ..Default::default()
+        }))
+        .expect("the device");
+        const SIZE: u32 = 128;
+        let (projection, _) = crate::gfx::pack_uniforms::pack_projection(70.0, 1.0, 256.0);
+        let view = glam::Mat4::from_rotation_y(0.15) * glam::Mat4::from_rotation_x(-0.05);
+        let pack = PackView::new(projection, view, SIZE);
+        // Sections (camera-relative origins) behind the walls and a few in front of them, each
+        // with geometry inside its cell and mesh bounds half a block around it.
+        let geometry = [glam::Vec3::new(1.0, 2.0, 1.0), glam::Vec3::new(15.0, 13.0, 14.0)];
+        let mut origins: Vec<[f32; 4]> = Vec::new();
+        for z in [-64.0, -96.0, -128.0, -176.0] {
+            for x in -6..6 {
+                for y in [-32.0, -16.0, 0.0, 16.0] {
+                    origins.push([x as f32 * 16.0, y, z, 0.0]);
+                }
+            }
+        }
+        for x in [-24.0, -8.0, 8.0] {
+            origins.push([x, -8.0, -26.0, 0.0]);
+        }
+        let n = origins.len();
+        let mut cull = Cull::new(&device, wgpu::TextureFormat::Rgba8Unorm, DepthTest::Early)
+            .expect("the culling pass");
+        cull.always = true;
+        cull.begin(&device);
+        for i in 0..n {
+            let mesh = [geometry[0] - 0.5, geometry[1] + 0.5];
+            let test = cull
+                .deferred(i, i as u32, 1, 6, section_box(Some(mesh)))
+                .expect("a test");
+            cull.place(test, 0, i as u32, 1);
+        }
+        let phase2: Vec<[u32; 5]> = (0..n as u32).map(|i| [6, 0, 0, 0, i]).collect();
+        let storage = |label, contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let origins_buffer = storage(
+            "origins",
+            bytemuck::cast_slice(&origins),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let globals = storage(
+            "globals",
+            bytemuck::bytes_of(&glam::Mat4::IDENTITY.to_cols_array()),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let mut uploads = super::super::upload::Uploads::new(&device);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        cull.upload(
+            &device,
+            &mut uploads,
+            &mut encoder,
+            &phase2,
+            &origins_buffer,
+            &globals,
+            Some(pack),
+        );
+        let test = cull.pack_test().expect("boxes to test");
+        // The pack's geometry: the walls (a box each, in camera-relative blocks), then the
+        // sections' geometry.
+        let walls = [
+            [[-60.0, -60.0, -31.0, 0.0], [-3.0, 60.0, -30.0, 0.0]],
+            [[3.0, -60.0, -31.0, 0.0], [60.0, 6.0, -30.0, 0.0]],
+        ];
+        let sections: Vec<[[f32; 4]; 2]> = origins
+            .iter()
+            .map(|o| {
+                let o = glam::Vec3::from_slice(o);
+                [(o + geometry[0]).extend(0.0), (o + geometry[1]).extend(0.0)]
+                    .map(|v| v.to_array())
+            })
+            .collect();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Pack geometry"),
+            source: wgpu::ShaderSource::Wgsl(PACK_GEOMETRY.into()),
+        });
+        let pipeline = |fragment: Option<&str>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Pack geometry"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(fragment.is_none()),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: fragment.map(|entry| wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let (walls_pipeline, seen_pipeline) = (pipeline(None), pipeline(Some("fs_seen")));
+        let seen = storage(
+            "seen",
+            &vec![0u8; n * 4],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let walls_buffer = storage(
+            "walls",
+            bytemuck::cast_slice(&walls),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let sections_buffer = storage(
+            "sections",
+            bytemuck::cast_slice(&sections),
+            wgpu::BufferUsages::STORAGE,
+        );
+        // The pack's `gbufferProjection * gbufferModelView`, which `PACK_GEOMETRY` fixes up
+        // itself; the marks are bound for `seen_pipeline`.
+        let group = |pipeline: &wgpu::RenderPipeline, jitter: [f32; 2], boxes: &wgpu::Buffer| {
+            let mut u = (projection * view).to_cols_array().to_vec();
+            u.extend([jitter[0], jitter[1], 0.0, 0.0]);
+            let uniform = storage("u", bytemuck::cast_slice(&u), wgpu::BufferUsages::UNIFORM);
+            let layout = pipeline.get_bind_group_layout(0);
+            let mut entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: boxes.as_entire_binding(),
+                },
+            ];
+            if std::ptr::eq(pipeline, &seen_pipeline) {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: seen.as_entire_binding(),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &entries,
+            })
+        };
+        let depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Pack depth"),
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let depth_pass = |encoder: &mut wgpu::CommandEncoder, load| {
+            encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                })
+                .forget_lifetime()
+        };
+        // Phase 1: the walls; then the test against their depth.
+        {
+            let mut rp = depth_pass(&mut encoder, wgpu::LoadOp::Clear(1.0));
+            rp.set_pipeline(&walls_pipeline);
+            rp.set_bind_group(0, &group(&walls_pipeline, [0.0; 2], &walls_buffer), &[]);
+            rp.draw(0..36, 0..walls.len() as u32);
+        }
+        test.draw(&mut depth_pass(&mut encoder, wgpu::LoadOp::Load));
+        // What the pack draws of each section, jittered up to a pixel each way.
+        let pixel = 2.0 / SIZE as f32;
+        for jitter in [[0.0, 0.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]] {
+            let mut rp = depth_pass(&mut encoder, wgpu::LoadOp::Load);
+            rp.set_pipeline(&seen_pipeline);
+            let jitter = [jitter[0] * pixel, jitter[1] * pixel];
+            rp.set_bind_group(0, &group(&seen_pipeline, jitter, &sections_buffer), &[]);
+            rp.draw(0..36, 0..n as u32);
+        }
+        cull.end(&device, &mut encoder);
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: n as u64 * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&seen, 0, &read, 0, n as u64 * 4);
+        uploads.finish(&encoder);
+        queue.submit([encoder.finish()]);
+        (cull.submitted().expect("a readback"))();
+        read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let drawn: Vec<u32> =
+            bytemuck::pod_collect_to_vec(&read.slice(..).get_mapped_range().unwrap());
+        // The next frame takes the results in.
+        cull.begin(&device);
+        let (mut in_sight, mut hidden) = (0, 0);
+        for (i, &drawn) in drawn.iter().enumerate() {
+            let tested_seen = cull.first(i as u32);
+            assert!(
+                drawn == 0 || tested_seen,
+                "section {i} at {:?} draws but its box was not seen",
+                origins[i]
+            );
+            in_sight += usize::from(drawn != 0);
+            hidden += usize::from(!tested_seen);
+        }
+        eprintln!("{n} sections: {in_sight} in sight, {hidden} left out");
+        assert!(in_sight >= 8, "the scene shows sections ({in_sight})");
+        assert!(hidden >= n / 3, "the walls hide sections ({hidden} of {n})");
     }
 }

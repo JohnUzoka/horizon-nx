@@ -16,7 +16,9 @@ impl Gpu {
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: adapter.limits(),
-            required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
+            // The forced early depth test for occlusion culling's (terrain_parts_tests.rs).
+            required_features: adapter.features()
+                & (wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::SHADER_EARLY_DEPTH_TEST),
             ..Default::default()
         }))
         .expect("GPU device required: setup failure is not a contract pass");
