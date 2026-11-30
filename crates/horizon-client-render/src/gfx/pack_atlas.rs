@@ -514,11 +514,34 @@ impl PackAtlas {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         arrays: &[wgpu::Texture],
-        layers: impl IntoIterator<Item = u32>,
+        layers: impl IntoIterator<Item = u32, IntoIter: Clone>,
     ) {
+        let layers = layers.into_iter();
         if let Some(stitched) = &self.stitched {
             return self.draw_sprites(stitched, device, encoder, layers);
         }
+        let used = |i: usize| layers.clone().any(|l| (l / self.split) as usize == i);
+        if !(0..arrays.len()).any(used) {
+            return;
+        }
+        // Every copy's subresources in their copy states at once: copy by copy, wgpu-core
+        // moves each source level and layer on its own, which deko3d makes a full barrier
+        // (with the L2 cache invalidated) a copy, a frame's animated layers times their levels.
+        encoder.transition_resources(
+            std::iter::empty(),
+            (arrays.iter().enumerate())
+                .filter(|&(i, _)| used(i))
+                .map(|(_, array)| wgpu::TextureTransition {
+                    texture: array,
+                    selector: None,
+                    state: wgpu::TextureUses::COPY_SRC,
+                })
+                .chain(std::iter::once(wgpu::TextureTransition {
+                    texture: &self.texture,
+                    selector: None,
+                    state: wgpu::TextureUses::COPY_DST,
+                })),
+        );
         for layer in layers {
             let Some(array) = arrays.get((layer / self.split) as usize) else {
                 continue;

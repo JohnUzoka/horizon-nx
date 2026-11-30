@@ -7758,7 +7758,7 @@ impl Renderer {
                         continue;
                     }
                     let arrays: Vec<_> = arrays.iter().map(|pair| pair[kind].clone()).collect();
-                    atlases[kind].copy(&self.device, encoder, &arrays, layers);
+                    atlases[kind].copy(&self.device, encoder, &arrays, layers.iter().copied());
                 }
             }
         }
