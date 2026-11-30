@@ -6817,6 +6817,10 @@ impl Renderer {
         if pack.is_none() {
             self.pack_atlas = None;
             self.pack_material_atlases = None;
+        } else {
+            // Frame generation never runs over a pack: its video memory goes to the pack's
+            // targets, made here.
+            self.frame_gen.release();
         }
         let instance = wgpu::vertex_attr_array![5=>Float32x4];
         let vertex = wgpu::VertexBufferLayout {
@@ -7056,6 +7060,8 @@ impl Renderer {
         label: String,
         started: std::time::Instant,
     ) {
+        // As `set_shader_pack`: the pack's targets are made on its thread from here.
+        self.frame_gen.release();
         let device = self.device.clone();
         let queue = self.queue.clone();
         let adapter = self.adapter.clone();
@@ -7241,6 +7247,8 @@ impl Renderer {
             self.replace_executor(None);
             return Ok(Vec::new());
         };
+        // As `set_shader_pack`: the pack's targets are made here.
+        self.frame_gen.release();
         let terrain_looks = looks::wanted(&self.adapter, report.looks())?;
         if terrain_looks && self.looks_layout.is_none() {
             self.looks_layout = Some(looks::layout(&self.device));
@@ -8086,7 +8094,9 @@ impl Renderer {
         // into frames of its own. Not over menus that blur the frame, a shader pack's own post
         // passes, HDR output without the HUD's layer (or the float frame HDR was started
         // with) or the title screen.
+        // A pack being built makes its targets on its own thread meanwhile: they need the room.
         let pack_draws = self.pack_post.as_ref().is_some_and(|p| p.1.is_some())
+            || self.pack_loading.is_some()
             || self.executor.is_some();
         let fg = self.frame_gen.on
             && !(self.frame_gen.paused || self.frame_gen.refused || self.frame_gen.no_room)
@@ -8100,8 +8110,8 @@ impl Renderer {
             && (self.surface.is_none()
                 || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
         if !self.frame_gen.on || pack_draws {
-            // Off, or off for as long as the pack is on: its video memory goes back too (a
-            // pack's targets need it on the Switch).
+            // Off, or off for as long as the pack loads or is on: its video memory goes back
+            // too (a pack's targets need it on the Switch).
             self.frame_gen.release();
         } else if !fg {
             self.frame_gen.stop();
