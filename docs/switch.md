@@ -85,6 +85,17 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
 - **GPU faults are logged.** deko3d's fatal errors and warnings (a GPU fault's details, a failed
   submission) go to `sdmc:/switch/deko3d.log`, where upstream's release library aborts without a
   word; the debug library adds misuse reports there.
+- **Copies out of an array layer start at that layer.** deko3d 0.5.0's `dkCmdBufCopyImage` reads
+  the source from layer 0 whatever layer the copy names, so every layer copied out of an array
+  came from layer 0. Classic (`shaders/`) packs, whose terrain draws per section here (deko3d's
+  128 MiB storage bindings are under the flat draws' 256 MiB pages), get a block atlas copied from
+  the sprite arrays one layer per cell: in 0.3.0 every block showed layer 0's sprite, tinted
+  (horizon-nx#13). The bridge (`bridge.c`'s `dkp_copy_image`) now starts the source view at the
+  layer. A copy from a 3D slice past 0 still reads slice 0; Horizon copies 3D images whole.
+  `HORIZON_PACK_ATLAS_DUMP=1` in `env.txt` writes each shader pack block atlas made to the game
+  folder as `pack_atlas.png`, with the table terrain reads it by as `pack_atlas.txt` (one line
+  per sprite layer: its corner and side in atlas pixels); `HORIZON_PACK_ATLAS=grid` gives flat
+  draws, where a device has them, the same grid instead of the stitched atlas.
 - **Fifo only.** Both renderers present with Fifo. Mailbox (swap interval 0) was tried on deko3d:
   25.7 FPS over 2 runs against Fifo's 26.0, with a one-second hitch in one run.
 
@@ -394,10 +405,3 @@ the card sees the `xn--` names.
 - Whether deko3d's ZCULL (the hardware's coarse depth rejection) engages for Horizon's depth buffer
   is unmeasured.
 - The effect of render distance and far-terrain detail on deko3d's GPU time is untested.
-- Classic (`shaders/`) packs show some blocks with another block's texture on deko3d (0.3.0,
-  horizon-nx#13; Vulkan and DirectX 12 on PCs draw them right). The packs build and run; the cause
-  isn't known yet. Two `env.txt` switches narrow it down: `HORIZON_PACK_ATLAS=grid` gives the packs'
-  terrain the block atlas built by copies (a grid of 64 px cells) instead of the stitched one
-  drawn sprite by sprite, and `HORIZON_PACK_ATLAS_DUMP=1` writes each atlas made to the game folder
-  as `pack_atlas.png`, with the table terrain reads it by as `pack_atlas.txt` (one line per sprite
-  layer: its corner and side in atlas pixels).

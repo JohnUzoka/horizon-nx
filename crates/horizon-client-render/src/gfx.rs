@@ -7314,9 +7314,18 @@ impl Renderer {
                 0
             };
             // `HORIZON_PACK_ATLAS=grid`: flat draws get the grid too (`pack_atlas::grid_requested`).
+            // Without flat draws (deko3d: storage bindings under `arena::PAGE_BYTES`) it is the
+            // grid anyway.
             let grid = pack_atlas::grid_requested();
-            if flat && grid {
-                log::info!("shader pack block atlas: a grid (HORIZON_PACK_ATLAS=grid)");
+            if grid || !flat {
+                log::info!(
+                    "shader pack block atlas: a grid ({})",
+                    if flat {
+                        "HORIZON_PACK_ATLAS=grid"
+                    } else {
+                        "terrain draws per section here, without flat draws"
+                    }
+                );
             }
             let stitched = (flat && !grid)
                 .then(|| {
