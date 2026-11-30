@@ -218,6 +218,7 @@ typedef struct {
     Context *ctx;
     DkMemBlock memory;
     DkImage image;
+    uint32_t type; // DkImageType
 } Texture;
 
 typedef struct {
@@ -675,6 +676,7 @@ void *dkp_texture(void *ptr, const DkpTextureDesc *desc) {
         return NULL;
     }
     texture->ctx = ctx;
+    texture->type = desc->type;
     dkImageInitialize(&texture->image, &layout, texture->memory, 0);
     return texture;
 }
@@ -1983,6 +1985,17 @@ void dkp_copy_image(void *command, void *src_ptr, const DkpRegion *src_region, v
     DkImageRect src_rect, dst_rect;
     region_view(&src_view, src, src_region, &src_rect);
     region_view(&dst_view, dst, dst_region, &dst_rect);
+    // deko3d 0.5.0's dkCmdBufCopyImage reads the source from layer 0 whatever srcRect's z: its
+    // copy-engine loop passes `srcZ = z` (dkCmdBufCopyImageToBuffer passes `srcRect->z + z`).
+    // Every layer copied out of an array came from layer 0: a shader pack's block atlas, a grid
+    // copied from the sprite arrays, had layer 0's sprite in every cell (horizon-nx#13). An
+    // array's first layer goes through the view instead, which deko3d adds to the image's
+    // address. A 3D image's view can't start at a slice, so a copy from a 3D slice past 0 still
+    // reads from slice 0; Horizon copies 3D images (shader pack images) whole, from slice 0.
+    if (src_rect.z && src->type != DkImageType_3D) {
+        src_view.layerOffset = src_rect.z;
+        src_rect.z = 0;
+    }
     dkCmdBufCopyImage(cmd->buffer, &src_view, &src_rect, &dst_view, &dst_rect, 0);
     cmd->busy |= busy_copy;
     cmd->counts[count_copies] += 1;
