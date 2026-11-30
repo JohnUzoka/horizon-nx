@@ -10249,6 +10249,7 @@ impl Game<'_> {
                         horizon_client::spans::time("spawn_player", || self.spawn_player())?;
                         #[cfg(target_os = "horizon")]
                         self.log_world_settings();
+                        self.log_gpu_passes();
                     }
                     let updated = Instant::now();
                     self.track_toggle_screens();
@@ -11181,6 +11182,7 @@ impl<'a> Game<'a> {
             player_model: None,
         };
         game.reset_entity_residency();
+        game.gpu_passes_from_env();
         Ok(game)
     }
 }

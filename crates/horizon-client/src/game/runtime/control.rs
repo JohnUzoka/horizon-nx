@@ -1856,6 +1856,47 @@ fn gpu_pass_switches(word: Option<&str>, now: (bool, bool)) -> Result<(bool, boo
     }
 }
 
+impl Game<'_> {
+    /// `HORIZON_GPU_PASSES=on|detail` (env.txt on the Switch): starts as `horizon-ctl gpu-passes`
+    /// would, for consoles without the control socket; `log_gpu_passes` writes the times.
+    pub(in crate::game) fn gpu_passes_from_env(&mut self) {
+        let Ok(word) = std::env::var("HORIZON_GPU_PASSES") else {
+            return;
+        };
+        match gpu_pass_switches(Some(word.trim()), (false, false)) {
+            Ok(switches) => (self.gpu_passes, self.gpu_pass_detail) = switches,
+            Err(e) => log::warn!("Horizon: HORIZON_GPU_PASSES: {e}"),
+        }
+    }
+    /// Every 300 frames while passes are timed for a measurement (`gpu-passes`), the median GPU
+    /// time of each of Horizon's passes and the shader pack's, in the log.
+    pub(in crate::game) fn log_gpu_passes(&self) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static FRAMES: AtomicU32 = AtomicU32::new(0);
+        if !self.gpu_passes || FRAMES.fetch_add(1, Ordering::Relaxed) % 300 != 299 {
+            return;
+        }
+        let Some(r) = self.renderer.as_ref() else {
+            return;
+        };
+        let list = |passes: Vec<(String, f32)>| {
+            let total: f32 = passes.iter().map(|p| p.1).sum();
+            let each: Vec<String> = passes.iter().map(|(n, ms)| format!("{n} {ms:.2}")).collect();
+            format!("{total:.2} ms: {}", each.join(", "))
+        };
+        log::info!(
+            "Horizon: GPU passes (medians, ms): own {}; shader pack {}",
+            list(r.own_pass_times()),
+            list(r.shader_pass_times()),
+        );
+        if self.gpu_pass_detail {
+            for (pass, parts) in r.own_pass_parts() {
+                log::info!("Horizon: GPU pass {pass} parts: {}", list(parts));
+            }
+        }
+    }
+}
+
 /// Adds the timed passes to a frame summary: Horizon's own under `gpu_passes`, the shader
 /// pack's (its sky, shadow map, post passes and tone map, by the names its manifest gives
 /// them) under `shader_passes`. Two keys, since a pack may name a pass as one of Horizon's
