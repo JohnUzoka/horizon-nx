@@ -178,6 +178,8 @@ impl Run {
             None,
         );
         queue.submit([encoder.finish()]);
+        // As `FrameGen::present` does once the frame is handed over.
+        self.fg.next_world();
         self.camera.reproject = Some(Mat4::IDENTITY);
         made
     }

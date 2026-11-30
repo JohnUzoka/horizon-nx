@@ -92,10 +92,12 @@ struct Gpu {
     format: wgpu::TextureFormat,
     flow: optical_flow::OpticalFlow,
     interpolation: interpolation::Interpolation,
-    /// This frame's world at the screen's size, and bindings that copy it or the
-    /// interpolation's output (`Post::finish_with`).
-    world: wgpu::TextureView,
-    world_group: wgpu::BindGroup,
+    /// The world at the screen's size, this frame's (`current`) and the last one's in turn,
+    /// which the interpolation reads as the previous frame instead of a copy; and bindings
+    /// that copy each or the interpolation's output (`Post::finish_with`).
+    worlds: [wgpu::TextureView; 2],
+    world_groups: [wgpu::BindGroup; 2],
+    current: usize,
     output_group: wgpu::BindGroup,
     /// The next interpolation has no previous frame.
     reset: bool,
@@ -309,38 +311,41 @@ impl FrameGen {
             .as_ref()
             .is_none_or(|g| g.size != size || g.format != format)
         {
-            let world = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Frame generation world"),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    // COPY_SRC: the interpolation keeps it as the previous frame.
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default());
+            let world = || {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Frame generation world"),
+                        size: wgpu::Extent3d {
+                            width: size[0],
+                            height: size[1],
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let worlds = [world(), world()];
             let interpolation = interpolation::Interpolation::new(device, size);
             self.gpu = Some(Gpu {
                 size,
                 format,
                 flow: optical_flow::OpticalFlow::new(device, size),
-                world_group: post.bind(device, &world),
+                world_groups: worlds.each_ref().map(|w| post.bind(device, w)),
                 output_group: post.bind(device, interpolation.output()),
                 interpolation,
-                world,
+                worlds,
+                current: 0,
                 reset: true,
             });
         }
-        self.gpu.as_ref().expect("made above").world.clone()
+        let gpu = self.gpu.as_ref().expect("made above");
+        gpu.worlds[gpu.current].clone()
     }
 
     /// Copy this frame's world onto `screen` for the real frame, or the made frame's
@@ -357,7 +362,7 @@ impl FrameGen {
         let group = if made {
             &gpu.output_group
         } else {
-            &gpu.world_group
+            &gpu.world_groups[gpu.current]
         };
         post.finish_as(encoder, screen, group, timing.map(|t| (t, "FG copy")));
     }
@@ -367,8 +372,8 @@ impl FrameGen {
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
     /// `None` where there was no room for its targets at the render size (#13624): nothing is
     /// drawn, and `no_room` is set.
-    /// `timing`: its passes are timed as "FG motion", "FG optical flow", "FG interpolation",
-    /// "FG keep" and "FG copy".
+    /// `timing`: its passes are timed as "FG motion", "FG optical flow", "FG interpolation"
+    /// and "FG copy".
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
@@ -390,14 +395,13 @@ impl FrameGen {
             .expect("track_entities() ran this frame");
         // Made when the render size changes, apart from the frame's own (the frame's are made
         // before it is drawn, `frame_targets::made`): what found no room is dropped, never kept.
-        let world = gpu.world.texture();
         let missing = super::frame_targets::made(
             device,
             super::frame_targets::Kind::FrameGeneration,
             || {
                 (
                     motion.missing(device, camera.render_size),
-                    (gpu.interpolation).missing(device, world, camera.render_size),
+                    (gpu.interpolation).missing(device, camera.render_size),
                 )
             },
         );
@@ -416,11 +420,13 @@ impl FrameGen {
             reproject * camera.view_proj,
         );
         let object_motion = motion.draw(device, encoder, &camera.depth, timing.as_deref_mut());
+        let (world, previous) = (&gpu.worlds[gpu.current], &gpu.worlds[1 - gpu.current]);
+        let world_group = &gpu.world_groups[gpu.current];
         gpu.flow.dispatch(
             device,
             queue,
             encoder,
-            &gpu.world,
+            world,
             peak,
             reset,
             timing.as_deref_mut(),
@@ -430,7 +436,8 @@ impl FrameGen {
             queue,
             encoder,
             &interpolation::Inputs {
-                color: &gpu.world,
+                color: world,
+                previous,
                 depth: &camera.depth,
                 render_size: camera.render_size,
                 jitter: camera.jitter,
@@ -445,18 +452,24 @@ impl FrameGen {
             },
             timing.as_deref_mut(),
         );
-        gpu.reset = false;
         let timing = timing.map(|t| (t, "FG copy"));
         if debug() == Some("motion") {
             post.finish_as(encoder, generated, &post.bind(device, &object_motion), timing);
-            return Some(true);
-        }
-        if reset {
-            post.finish_as(encoder, generated, &gpu.world_group, timing);
+        } else if reset {
+            post.finish_as(encoder, generated, world_group, timing);
         } else {
             post.finish_as(encoder, generated, &gpu.output_group, timing);
         }
-        Some(!reset)
+        gpu.reset = false;
+        Some(!reset || debug() == Some("motion"))
+    }
+
+    /// The frame is handed over (`present`): its world becomes the previous one, and the next
+    /// frame draws into the other.
+    fn next_world(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.current = 1 - gpu.current;
+        }
     }
 
     /// The present thread presented a frame.
@@ -469,6 +482,7 @@ impl FrameGen {
     /// Hand this frame's pair to the present thread, after the frame's submission: the
     /// made frame (when `made`) goes first.
     pub fn present(&mut self, real: wgpu::Texture, generated: wgpu::Texture, made: bool) {
+        self.next_world();
         let now = Instant::now();
         if let Some(last) = self.last {
             // A real frame's time, smoothed: the made frame shows for half of it.

@@ -43,8 +43,11 @@ use glam::Mat4;
 pub struct Inputs<'a> {
     /// This frame's colour without the hand and HUD: `display` size, a filterable
     /// float texture (gamma-encoded RGB: the swapchain's values, or the float frame's light
-    /// past 1, which the blend keeps) that can be copied from.
+    /// past 1, which the blend keeps).
     pub color: &'a wgpu::TextureView,
+    /// The last dispatch's `color` (`PREVIOUS_INTERPOLATION_SOURCE`), as it was: the caller
+    /// alternates two, instead of a copy (a full barrier each way on deko3d).
+    pub previous: &'a wgpu::TextureView,
     /// This frame's depth: `Depth32Float` at `render_size`, reversed (1 at the near
     /// plane, 0 at the far one), finite, jittered by `jitter`.
     pub depth: &'a wgpu::TextureView,
@@ -144,8 +147,6 @@ pub struct Interpolation {
     interpolated: wgpu::TextureView,
     output: wgpu::TextureView,
     inpainting_pyramid: Pyramid,
-    /// The last dispatch's colour (`PREVIOUS_INTERPOLATION_SOURCE`), made on the first.
-    previous: Option<wgpu::Texture>,
     render: Option<RenderTargets>,
     /// `keep` took something new: the next dispatch has no previous frame.
     fresh: bool,
@@ -153,7 +154,6 @@ pub struct Interpolation {
 
 /// `Interpolation::missing`'s: what a dispatch needs made.
 pub struct Missing {
-    previous: Option<wgpu::Texture>,
     render: Option<RenderTargets>,
 }
 
@@ -375,74 +375,44 @@ impl Interpolation {
                 display,
                 INPAINTING_LEVELS,
             ),
-            previous: None,
             render: None,
             fresh: false,
         }
     }
 
-    /// What a dispatch of `color` (its texture) at `render_size` needs that isn't made yet:
-    /// the copy of the previous frame and the targets at the render size. Made apart so that
-    /// frame generation can do without them where there is no room (`FrameGen::generate`);
-    /// `keep` takes them.
-    pub fn missing(
-        &self,
-        device: &wgpu::Device,
-        color: &wgpu::Texture,
-        render_size: [u32; 2],
-    ) -> Missing {
-        let previous = self
-            .previous
-            .as_ref()
-            .is_none_or(|p| p.size() != color.size() || p.format() != color.format())
-            .then(|| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Frame interpolation previous frame"),
-                    size: color.size(),
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: color.format(),
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                })
-            });
+    /// What a dispatch at `render_size` needs that isn't made yet: the targets at the render
+    /// size. Made apart so that frame generation can do without them where there is no room
+    /// (`FrameGen::generate`); `keep` takes them.
+    pub fn missing(&self, device: &wgpu::Device, render_size: [u32; 2]) -> Missing {
         let render = (self.render.as_ref())
             .is_none_or(|r| r.size != render_size)
             .then(|| RenderTargets::new(device, render_size));
-        Missing { previous, render }
+        Missing { render }
     }
 
     /// Keeps what `missing` made: anything new and the next dispatch has no previous frame.
     pub fn keep(&mut self, missing: Missing) {
-        if let Some(previous) = missing.previous {
-            self.previous = Some(previous);
-            self.fresh = true;
-        }
         if let Some(render) = missing.render {
             self.render = Some(render);
             self.fresh = true;
         }
     }
 
-    /// The frame halfway between the previous dispatch's `color` and this one's, into
-    /// `output`. Keeps what it needs of this frame for the next dispatch. `timing`: timed as
-    /// "FG interpolation", and the copy it keeps as "FG keep".
+    /// The frame halfway between `inputs.previous` and `inputs.color`, into `output`.
+    /// `timing`: timed as "FG interpolation".
     pub fn dispatch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         inputs: &Inputs,
-        mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
+        timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) {
-        let color = inputs.color.texture();
-        let missing = self.missing(device, color, inputs.render_size);
+        let missing = self.missing(device, inputs.render_size);
         self.keep(missing);
         let reset = inputs.reset || std::mem::take(&mut self.fresh);
         let r = self.render.as_ref().expect("kept above");
-        let previous_texture = self.previous.as_ref().expect("kept above");
-        let previous = previous_texture.create_view(&Default::default());
+        let previous = inputs.previous;
         let display = self.display.map(|v| v as i32);
         let render = inputs.render_size.map(|v| v as i32);
         let flow_size = self
@@ -520,7 +490,7 @@ impl Interpolation {
         let colors = || {
             [
                 (3, view(inputs.color)),
-                (4, view(&previous)),
+                (4, view(previous)),
                 (1, sampler()),
             ]
         };
@@ -621,9 +591,7 @@ impl Interpolation {
         let (dx, dy) = groups_for(self.display);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Frame interpolation"),
-            timestamp_writes: timing
-                .as_deref_mut()
-                .and_then(|t| t.compute_writes("FG interpolation")),
+            timestamp_writes: timing.and_then(|t| t.compute_writes("FG interpolation")),
         });
         let mut run = |pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, (x, y)| {
             pass.set_pipeline(pipeline);
@@ -666,15 +634,6 @@ impl Interpolation {
         }
         run(&p.inpainting, &inpainting, (dx, dy));
         drop(pass);
-        let keep = timing.as_deref_mut().map(|t| (t.encoder_begin(encoder, "FG keep"), t));
-        encoder.copy_texture_to_texture(
-            color.as_image_copy(),
-            previous_texture.as_image_copy(),
-            color.size(),
-        );
-        if let Some((entry, t)) = keep {
-            t.encoder_end(encoder, entry);
-        }
     }
 
     /// The interpolated frame: `display` size, `Rgba16Float`, sampled; its colour is
@@ -788,7 +747,7 @@ mod tests {
             .iter()
             .map(|s| {
                 let pixels = of::pattern(size, seed, *s);
-                // COPY_SRC as the frame generation's world texture has.
+                // Sampled, as the frame generation's world textures are.
                 let t = device.create_texture(&wgpu::TextureDescriptor {
                     label: None,
                     size: wgpu::Extent3d {
@@ -800,9 +759,7 @@ mod tests {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
                 queue.write_texture(
@@ -827,6 +784,7 @@ mod tests {
                 &mut encoder,
                 &Inputs {
                     color,
+                    previous: &frames[i.saturating_sub(1)].0,
                     depth: &depth,
                     render_size: size,
                     jitter: [0.0; 2],
