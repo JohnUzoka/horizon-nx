@@ -382,7 +382,7 @@ fn prepare_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ffx_frameinterpolation_setup.h: the frames since the last reset (the vector fields are
-// cleared by the encoder).
+// cleared by `clear_pass`).
 @compute @workgroup_size(1)
 fn setup_pass() {
     if params.reset != 0u || has_scene_changed() {
@@ -390,6 +390,24 @@ fn setup_pass() {
     } else {
         counters[COUNTER_FRAME_INDEX_SINCE_LAST_RESET] += 1u;
     }
+}
+
+// The rest of ffx_frameinterpolation_setup.h: the vector fields and reconstructed depths the
+// passes take atomic maximums into, cleared each frame. A pass, as AMD's, not an encoder clear:
+// on deko3d that is a copy, and a full barrier between it and the passes.
+@compute @workgroup_size(8, 8)
+fn clear_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = vec2<i32>(gid.xy);
+    if !is_on_screen(p, params.render_size) {
+        return;
+    }
+    let i = render_index(p);
+    atomicStore(&rec_prev_depth[i], 0u);
+    atomicStore(&rec_interp_depth[i], 0u);
+    atomicStore(&game_field_x[i], 0u);
+    atomicStore(&game_field_y[i], 0u);
+    atomicStore(&of_field_x[i], 0u);
+    atomicStore(&of_field_y[i], 0u);
 }
 
 // ffx_frameinterpolation_reconstruct_previous_depth.h: the interpolated frame's depth.

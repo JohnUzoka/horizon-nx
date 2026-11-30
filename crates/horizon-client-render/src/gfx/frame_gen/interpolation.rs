@@ -94,6 +94,7 @@ const GAME_LEVELS: u32 = 11;
 const INPAINTING_LEVELS: u32 = 10;
 
 struct Pipelines {
+    clear: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
     setup: wgpu::ComputePipeline,
     reconstruct_previous_depth: wgpu::ComputePipeline,
@@ -185,7 +186,9 @@ fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(4),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        // Cleared by `clear_pass`, never copied to: no copy on deko3d's copy engine, and no full
+        // barrier for one between the frame's passes.
+        usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     })
 }
@@ -328,6 +331,7 @@ impl Interpolation {
         Self {
             display,
             pipelines: Pipelines {
+                clear: pipeline("clear_pass"),
                 prepare: pipeline("prepare_pass"),
                 setup: pipeline("setup_pass"),
                 reconstruct_previous_depth: pipeline("reconstruct_previous_depth_pass"),
@@ -477,24 +481,23 @@ impl Interpolation {
             &self.inpainting_level_params,
             &self.inpainting_pyramid.sizes,
         );
-        for b in [
-            &r.rec_prev_depth,
-            &r.rec_interp_depth,
-            &r.game_x,
-            &r.game_y,
-            &r.of_x,
-            &r.of_y,
-        ] {
-            encoder.clear_buffer(b, 0, None);
-        }
-        if reset {
-            encoder.clear_buffer(&self.counters, 0, None);
-        }
         let p = &self.pipelines;
         let params = || whole(&self.params);
         let sampler = || wgpu::BindingResource::Sampler(&self.sampler);
         let groups =
             |pipeline, entries: &[(u32, wgpu::BindingResource)]| bind(device, pipeline, entries);
+        let clear = groups(
+            &p.clear,
+            &[
+                (0, params()),
+                (9, whole(&r.rec_prev_depth)),
+                (10, whole(&r.rec_interp_depth)),
+                (13, whole(&r.game_x)),
+                (14, whole(&r.game_y)),
+                (17, whole(&r.of_x)),
+                (18, whole(&r.of_y)),
+            ],
+        );
         let prepare = groups(
             &p.prepare,
             &[
@@ -627,6 +630,7 @@ impl Interpolation {
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(x, y, 1);
         };
+        run(&p.clear, &clear, (rx, ry));
         run(&p.prepare, &prepare, (rx, ry));
         run(&p.setup, &setup, (1, 1));
         if !reset {
