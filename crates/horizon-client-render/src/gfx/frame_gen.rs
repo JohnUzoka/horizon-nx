@@ -22,7 +22,7 @@ use glam::{DMat4, DVec3, Mat4};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -482,32 +482,28 @@ impl FrameGen {
             self.made_share = Some(self.made as f32 / self.real as f32);
             (self.real, self.made, self.shown_since) = (0, 0, now);
         }
-        let Some(send) = self.presenter.as_ref().and_then(|p| p.send.as_ref()) else {
+        let Some(presenter) = self.presenter.as_ref() else {
             return;
         };
-        let pair = if generated_only() {
-            Pair {
-                first: None,
-                second: generated,
-                spare: Some(real),
-                interval: self.interval,
-            }
-        } else if made {
-            Pair {
-                first: Some(generated),
-                second: real,
-                spare: None,
-                interval: self.interval,
-            }
-        } else {
-            Pair {
-                first: None,
-                second: real,
-                spare: Some(generated),
-                interval: self.interval,
-            }
+        let Some(send) = presenter.send.as_ref() else {
+            return;
         };
-        let _ = send.send(pair);
+        // This frame is submitted: what the present thread submits from here on goes behind it.
+        let index = presenter.handed.fetch_add(1, Ordering::Relaxed) + 1;
+        let (first, second, spare) = if generated_only() {
+            (None, generated, Some(real))
+        } else if made {
+            (Some(generated), real, None)
+        } else {
+            (None, real, Some(generated))
+        };
+        let _ = send.send(Pair {
+            first,
+            second,
+            spare,
+            interval: self.interval,
+            index,
+        });
     }
 }
 
@@ -632,12 +628,91 @@ fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Te
 }
 
 /// One real frame's frames for the present thread: `first` (the made frame) now,
-/// `second` (the real one) half an `interval` later; `spare` goes straight back.
+/// `second` (the real one) half an `interval` later; `spare` goes straight back. `index`:
+/// the pair's number, counted as `Presenter::handed` counts.
 struct Pair {
     first: Option<wgpu::Texture>,
     second: wgpu::Texture,
     spare: Option<wgpu::Texture>,
     interval: Duration,
+    index: u64,
+}
+
+/// `HORIZON_FRAMEGEN_PACING` (env.txt on the Switch), for a console A/B of how the real frame
+/// follows the made one. Either value also logs what the present thread saw every 5 s
+/// (`PacingLog`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pacing {
+    /// `sleep`, and unset (without the log): the real frame is presented half a real frame
+    /// after the made one.
+    Sleep,
+    /// `fifo`: right after it. With Fifo the display shows each for a refresh at least, and
+    /// the copy of the real frame isn't queued behind the next frame's work, which the GPU
+    /// runs in order (deko3d's single queue) while the thread sleeps.
+    Fifo,
+}
+
+impl Pacing {
+    fn from_env() -> (Self, bool) {
+        match std::env::var("HORIZON_FRAMEGEN_PACING").ok().as_deref() {
+            Some("fifo") => (Pacing::Fifo, true),
+            Some("sleep") => (Pacing::Sleep, true),
+            Some(other) => {
+                log::warn!("Horizon: HORIZON_FRAMEGEN_PACING={other}: fifo or sleep");
+                (Pacing::Sleep, false)
+            }
+            None => (Pacing::Sleep, false),
+        }
+    }
+}
+
+/// What the present thread saw since the last log, under `HORIZON_FRAMEGEN_PACING`.
+#[derive(Default)]
+struct PacingLog {
+    since: Option<Instant>,
+    pairs: u32,
+    made: u32,
+    /// Real frames copied after the renderer had handed over the next pair: their copy and
+    /// present are queued behind that frame's work.
+    behind: u32,
+    /// Milliseconds the acquires of made and of real frames waited, and from the made
+    /// frame's present to the real one's.
+    acquire_made: Vec<f32>,
+    acquire_real: Vec<f32>,
+    made_to_real: Vec<f32>,
+}
+
+impl PacingLog {
+    fn log_if_due(&mut self, pacing: Pacing) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        if now - since < Duration::from_secs(5) || self.pairs == 0 {
+            return;
+        }
+        let median = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let max = |v: &[f32]| v.iter().copied().fold(0.0, f32::max);
+        log::info!(
+            "Horizon: frame generation pacing ({pacing:?}) over {:.1} s: {} real, {} made; real \
+             frames queued behind the next frame: {:.0}%; acquire wait p50/max made {:.1}/{:.1} \
+             ms, real {:.1}/{:.1} ms; made to real present p50 {:.1} ms",
+            (now - since).as_secs_f32(),
+            self.pairs,
+            self.made,
+            100.0 * self.behind as f32 / self.pairs as f32,
+            median(&mut self.acquire_made),
+            max(&self.acquire_made),
+            median(&mut self.acquire_real),
+            max(&self.acquire_real),
+            median(&mut self.made_to_real),
+        );
+        *self = Self {
+            since: Some(now),
+            ..Self::default()
+        };
+    }
 }
 
 /// Whether the present thread may call `Window::pre_present_notify`.
@@ -660,6 +735,8 @@ struct Presenter {
     failed: Arc<AtomicBool>,
     /// A frame was presented.
     shown: Arc<AtomicBool>,
+    /// Pairs handed over, each after its frame was submitted.
+    handed: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -683,12 +760,17 @@ impl Presenter {
         let failed_here = failed.clone();
         let shown = Arc::new(AtomicBool::new(false));
         let shown_here = shown.clone();
+        let handed = Arc::new(AtomicU64::new(0));
+        let handed_here = handed.clone();
+        let (pacing, logged) = Pacing::from_env();
         let thread = thread::Builder::new()
             .name("Frame generation present".into())
             .spawn(move || {
+                // How long the acquire waited, and the pairs handed over when its copy was
+                // submitted (the frames it is queued behind).
                 let show = |texture: &wgpu::Texture| {
                     if failed_here.load(Ordering::Relaxed) {
-                        return;
+                        return (Duration::ZERO, 0);
                     }
                     // Anything but a frame (outdated, lost, occluded...): the renderer
                     // stops this thread and acquires itself, handling it as it does
@@ -696,6 +778,7 @@ impl Presenter {
                     // This runs off the main thread. On macOS the Metal acquire must
                     // not call into AppKit here, and `nextDrawable` must be able to
                     // time out: the main thread waits on this thread for targets.
+                    let acquiring = Instant::now();
                     let target = match surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(t) => t,
                         wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
@@ -704,38 +787,61 @@ impl Presenter {
                         }
                         _ => {
                             failed_here.store(true, Ordering::Relaxed);
-                            return;
+                            return (acquiring.elapsed(), 0);
                         }
                     };
+                    let waited = acquiring.elapsed();
                     let mut encoder = device.create_command_encoder(&Default::default());
                     encoder.copy_texture_to_texture(
                         texture.as_image_copy(),
                         target.texture.as_image_copy(),
                         target.texture.size(),
                     );
+                    let handed = handed_here.load(Ordering::Relaxed);
                     queue.submit([encoder.finish()]);
                     if notify_before_present(vsync) {
                         window.pre_present_notify();
                     }
                     queue.present(target);
                     shown_here.store(true, Ordering::Relaxed);
+                    (waited, handed)
                 };
+                let mut log = PacingLog::default();
+                let ms = |d: Duration| d.as_secs_f32() * 1000.0;
                 while let Ok(pair) = receive.recv() {
+                    let mut made_shown = None;
                     if let Some(first) = pair.first {
                         let shown = Instant::now();
-                        show(&first);
+                        let (waited, _) = show(&first);
                         let _ = give.send(first);
+                        made_shown = Some(Instant::now());
+                        if logged {
+                            log.made += 1;
+                            log.acquire_made.push(ms(waited));
+                        }
                         // ponytail: sleep pacing; a spin for the last half millisecond
                         // if it shows uneven on some systems.
                         let due = shown + pair.interval / 2;
-                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        if pacing == Pacing::Sleep
+                            && let Some(wait) = due.checked_duration_since(Instant::now())
+                        {
                             thread::sleep(wait);
                         }
                     }
-                    show(&pair.second);
+                    let (waited, handed) = show(&pair.second);
+                    let behind = handed > pair.index;
                     let _ = give.send(pair.second);
                     if let Some(spare) = pair.spare {
                         let _ = give.send(spare);
+                    }
+                    if logged {
+                        log.pairs += 1;
+                        log.behind += u32::from(behind);
+                        log.acquire_real.push(ms(waited));
+                        if let Some(at) = made_shown {
+                            log.made_to_real.push(ms(at.elapsed()));
+                        }
+                        log.log_if_due(pacing);
                     }
                 }
             })
@@ -746,6 +852,7 @@ impl Presenter {
             free,
             failed,
             shown,
+            handed,
             thread: Some(thread),
         }
     }
