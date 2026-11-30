@@ -159,8 +159,8 @@ impl Run {
     }
 
     /// One frame: `pixels` drawn onto the world at the screen's size, and the made frame's
-    /// world onto `made`. Whether there is a made frame.
-    fn frame(&mut self, pixels: &[[f32; 4]], made: &wgpu::TextureView) -> bool {
+    /// world onto `made`. Whether there is a made frame (`FrameGen::generate`).
+    fn frame(&mut self, pixels: &[[f32; 4]], made: &wgpu::TextureView) -> Option<bool> {
         let (device, queue) = (&self.device, &self.queue);
         let world = self.fg.world(device, &self.post, &self.config, FLOAT);
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -183,6 +183,23 @@ impl Run {
     }
 }
 
+/// No room for its targets at the render size, made on its first frame (#13624): no made frame,
+/// no panic, and once the frame is drawn frame generation keeps nothing it made and stays off.
+#[test]
+fn no_room_for_its_targets_turns_frame_generation_off() {
+    let Some(mut run) = Run::new() else {
+        return;
+    };
+    let made = texture(&run.device, FLOAT);
+    let made_view = made.create_view(&Default::default());
+    crate::gfx::frame_targets::NO_ROOM.set(1);
+    assert_eq!(run.frame(&light([0, 0]), &made_view), None);
+    assert!(run.fg.no_room);
+    run.fg.drop_made();
+    assert!(run.fg.gpu.is_none() && run.fg.motion.is_none());
+    run.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+}
+
 /// A highlight at 8 times paper white among primaries, moving 4 pixels: the made frame has
 /// it halfway, as bright, and holds no negative or non-finite value. Light past 1 would
 /// spill out of the optical flow's 8-bit luma without the float frame's.
@@ -199,7 +216,7 @@ fn a_made_frame_of_the_float_frame_keeps_its_light_and_lands_halfway() {
         run.frame(&still, &made_view);
     }
     let moved = light([4, 0]);
-    assert!(run.frame(&moved, &made_view));
+    assert_eq!(run.frame(&moved, &made_view), Some(true));
     let got = read_float(&run.device, &run.queue, &made);
     assert!(
         got.iter().flatten().all(|v| v.is_finite() && *v >= 0.0),

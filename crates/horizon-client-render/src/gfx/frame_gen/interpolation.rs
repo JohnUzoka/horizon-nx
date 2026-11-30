@@ -146,6 +146,14 @@ pub struct Interpolation {
     /// The last dispatch's colour (`PREVIOUS_INTERPOLATION_SOURCE`), made on the first.
     previous: Option<wgpu::Texture>,
     render: Option<RenderTargets>,
+    /// `keep` took something new: the next dispatch has no previous frame.
+    fresh: bool,
+}
+
+/// `Interpolation::missing`'s: what a dispatch needs made.
+pub struct Missing {
+    previous: Option<wgpu::Texture>,
+    render: Option<RenderTargets>,
 }
 
 fn texture(
@@ -365,6 +373,51 @@ impl Interpolation {
             ),
             previous: None,
             render: None,
+            fresh: false,
+        }
+    }
+
+    /// What a dispatch of `color` (its texture) at `render_size` needs that isn't made yet:
+    /// the copy of the previous frame and the targets at the render size. Made apart so that
+    /// frame generation can do without them where there is no room (`FrameGen::generate`);
+    /// `keep` takes them.
+    pub fn missing(
+        &self,
+        device: &wgpu::Device,
+        color: &wgpu::Texture,
+        render_size: [u32; 2],
+    ) -> Missing {
+        let previous = self
+            .previous
+            .as_ref()
+            .is_none_or(|p| p.size() != color.size() || p.format() != color.format())
+            .then(|| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Frame interpolation previous frame"),
+                    size: color.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: color.format(),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            });
+        let render = (self.render.as_ref())
+            .is_none_or(|r| r.size != render_size)
+            .then(|| RenderTargets::new(device, render_size));
+        Missing { previous, render }
+    }
+
+    /// Keeps what `missing` made: anything new and the next dispatch has no previous frame.
+    pub fn keep(&mut self, missing: Missing) {
+        if let Some(previous) = missing.previous {
+            self.previous = Some(previous);
+            self.fresh = true;
+        }
+        if let Some(render) = missing.render {
+            self.render = Some(render);
+            self.fresh = true;
         }
     }
 
@@ -380,34 +433,11 @@ impl Interpolation {
         mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) {
         let color = inputs.color.texture();
-        let mut reset = inputs.reset;
-        if self
-            .previous
-            .as_ref()
-            .is_none_or(|p| p.size() != color.size() || p.format() != color.format())
-        {
-            self.previous = Some(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Frame interpolation previous frame"),
-                size: color.size(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: color.format(),
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            }));
-            reset = true;
-        }
-        if self
-            .render
-            .as_ref()
-            .is_none_or(|r| r.size != inputs.render_size)
-        {
-            self.render = Some(RenderTargets::new(device, inputs.render_size));
-            reset = true;
-        }
-        let r = self.render.as_ref().expect("made above");
-        let previous_texture = self.previous.as_ref().expect("made above");
+        let missing = self.missing(device, color, inputs.render_size);
+        self.keep(missing);
+        let reset = inputs.reset || std::mem::take(&mut self.fresh);
+        let r = self.render.as_ref().expect("kept above");
+        let previous_texture = self.previous.as_ref().expect("kept above");
         let previous = previous_texture.create_view(&Default::default());
         let display = self.display.map(|v| v as i32);
         let render = inputs.render_size.map(|v| v as i32);

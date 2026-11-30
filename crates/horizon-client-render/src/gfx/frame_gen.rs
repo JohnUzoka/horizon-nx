@@ -150,6 +150,12 @@ impl FrameGen {
     /// is off until the surface is configured again.
     pub(super) fn out_of_room(&mut self) {
         self.stop();
+        self.drop_made();
+    }
+
+    /// `out_of_room` but for the present thread, which shows the frame being drawn: the next
+    /// frame finds it `no_room` and stops it.
+    pub(super) fn drop_made(&mut self) {
         self.gpu = None;
         self.offscreen_generated = None;
         self.motion = None;
@@ -347,6 +353,8 @@ impl FrameGen {
     /// Draw the made frame's world onto `generated`. `peak`: on the float frame, the
     /// display's peak in paper whites (`OpticalFlow::dispatch`). Returns false when there is
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
+    /// `None` where there was no room for its targets at the render size (#13624): nothing is
+    /// drawn, and `no_room` is set.
     /// `timing`: its passes are timed as "FG motion", "FG optical flow", "FG interpolation",
     /// "FG keep" and "FG copy".
     #[allow(clippy::too_many_arguments)]
@@ -360,7 +368,7 @@ impl FrameGen {
         camera: &Camera,
         peak: Option<f32>,
         mut timing: Option<&mut super::pack_timing::PassTiming>,
-    ) -> bool {
+    ) -> Option<bool> {
         let gpu = self.gpu.as_mut().expect("world() ran this frame");
         let reset = gpu.reset || camera.reproject.is_none();
         let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
@@ -368,6 +376,25 @@ impl FrameGen {
             .motion
             .as_mut()
             .expect("track_entities() ran this frame");
+        // Made when the render size changes, apart from the frame's own (the frame's are made
+        // before it is drawn, `frame_targets::made`): what found no room is dropped, never kept.
+        let world = gpu.world.texture();
+        let missing = super::frame_targets::made(
+            device,
+            super::frame_targets::Kind::FrameGeneration,
+            || {
+                (
+                    motion.missing(device, camera.render_size),
+                    (gpu.interpolation).missing(device, world, camera.render_size),
+                )
+            },
+        );
+        let Some((motion_missing, interpolation_missing)) = missing else {
+            self.no_room = true;
+            return None;
+        };
+        motion.keep(motion_missing);
+        gpu.interpolation.keep(interpolation_missing);
         motion.prepare(
             device,
             queue,
@@ -410,14 +437,14 @@ impl FrameGen {
         let timing = timing.map(|t| (t, "FG copy"));
         if debug() == Some("motion") {
             post.finish_as(encoder, generated, &post.bind(device, &object_motion), timing);
-            return true;
+            return Some(true);
         }
         if reset {
             post.finish_as(encoder, generated, &gpu.world_group, timing);
         } else {
             post.finish_as(encoder, generated, &gpu.output_group, timing);
         }
-        !reset
+        Some(!reset)
     }
 
     /// The present thread presented a frame.
@@ -476,7 +503,9 @@ impl super::Renderer {
     /// Frame generation's part of a frame once the world is drawn (`scaled`): the world at the
     /// screen's size becomes the real frame's on `view_target` (`target`'s), and the made
     /// frame is drawn onto `generated`, the hand and HUD over it (`overlay`) as over the real
-    /// one. Returns whether there is a made frame.
+    /// one. Returns whether there is a made frame. Where its targets at the render size found
+    /// no room, there is none, and nothing it made is kept once the frame is drawn
+    /// (`FrameGen::drop_made`): this frame's real one is still shown.
     ///
     /// With HDR output the made frame's world is light, as the real one's: it takes the frame
     /// first and goes through the same passes, the tone curve, the HUD's layer and the last
@@ -520,7 +549,7 @@ impl super::Renderer {
             }
         };
         let (device, queue) = (&self.device, &self.queue);
-        let made = self.frame_gen.generate(
+        let outcome = self.frame_gen.generate(
             device,
             queue,
             encoder,
@@ -530,6 +559,7 @@ impl super::Renderer {
             peak,
             self.own_timing.as_mut(),
         );
+        let made = outcome == Some(true);
         // With HDR output, a reset's world too under the debug view, which shows `generated`.
         if made || peak.is_some() && generated_only() {
             self.draw_overlay(encoder, frame, made_onto.0, made_onto.1, overlay);
@@ -546,6 +576,9 @@ impl super::Renderer {
                 debug,
                 self.own_timing.as_mut(),
             );
+        }
+        if outcome.is_none() {
+            self.frame_gen.drop_made();
         }
         made
     }

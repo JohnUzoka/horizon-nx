@@ -55,6 +55,12 @@ pub(in crate::gfx) struct ObjectMotion {
     target: Option<([u32; 2], wgpu::TextureView)>,
 }
 
+/// `ObjectMotion::missing`'s: what a frame's `prepare` needs made.
+pub(in crate::gfx) struct Missing {
+    target: Option<([u32; 2], wgpu::TextureView)>,
+    vertices: Option<wgpu::Buffer>,
+}
+
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 impl ObjectMotion {
@@ -200,19 +206,11 @@ impl ObjectMotion {
         self.camera = camera;
     }
 
-    /// Upload what `track` staged and the projections for `draw`, at `size` (the world's
-    /// render size): `jittered` the world's (TAA's jitter in it), `current` the same without
-    /// the jitter, `previous` last frame's from this frame's camera.
-    pub(in crate::gfx) fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        size: [u32; 2],
-        jittered: Mat4,
-        current: Mat4,
-        previous: Mat4,
-    ) {
-        if self.target.as_ref().is_none_or(|t| t.0 != size) {
+    /// What `prepare` at `size` needs that isn't made yet: its target and a larger vertex
+    /// buffer. Made apart so that frame generation can do without them where there is no room
+    /// (`FrameGen::generate`); `keep` takes them.
+    pub(in crate::gfx) fn missing(&self, device: &wgpu::Device, size: [u32; 2]) -> Missing {
+        let target = self.target.as_ref().is_none_or(|t| t.0 != size).then(|| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Frame generation motion"),
                 size: wgpu::Extent3d {
@@ -229,12 +227,39 @@ impl ObjectMotion {
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
-            self.target = Some((size, texture.create_view(&Default::default())));
+            (size, texture.create_view(&Default::default()))
+        });
+        let bytes = std::mem::size_of_val(self.staged.as_slice()) as u64;
+        let vertices =
+            (bytes > self.vertices.size()).then(|| vertex_buffer(device, bytes.next_power_of_two()));
+        Missing { target, vertices }
+    }
+
+    /// Keeps what `missing` made.
+    pub(in crate::gfx) fn keep(&mut self, missing: Missing) {
+        if let Some(target) = missing.target {
+            self.target = Some(target);
         }
+        if let Some(vertices) = missing.vertices {
+            self.vertices = vertices;
+        }
+    }
+
+    /// Upload what `track` staged and the projections for `draw`, at `size` (the world's
+    /// render size): `jittered` the world's (TAA's jitter in it), `current` the same without
+    /// the jitter, `previous` last frame's from this frame's camera.
+    pub(in crate::gfx) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: [u32; 2],
+        jittered: Mat4,
+        current: Mat4,
+        previous: Mat4,
+    ) {
+        let missing = self.missing(device, size);
+        self.keep(missing);
         let bytes: &[u8] = bytemuck::cast_slice(&self.staged);
-        if bytes.len() as u64 > self.vertices.size() {
-            self.vertices = vertex_buffer(device, (bytes.len() as u64).next_power_of_two());
-        }
         if !bytes.is_empty() {
             queue.write_buffer(&self.vertices, 0, bytes);
         }
