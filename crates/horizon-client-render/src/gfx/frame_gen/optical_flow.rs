@@ -344,7 +344,8 @@ impl OpticalFlow {
     /// a float texture holding Horizon's frame (gamma-encoded RGB: the swapchain's values,
     /// AMD's SDR back buffer, or the float frame's light, 1 at paper white). `peak`: on the
     /// float frame, the display's peak in paper whites. `reset`: the previous frame is
-    /// unrelated (first frame, resize, teleport).
+    /// unrelated (first frame, resize, teleport). `timing`: the pass is timed as "FG optical flow".
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
         &mut self,
         device: &wgpu::Device,
@@ -353,6 +354,7 @@ impl OpticalFlow {
         color: &wgpu::TextureView,
         peak: Option<f32>,
         reset: bool,
+        timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) {
         let reset = reset || self.first;
         self.first = false;
@@ -392,7 +394,7 @@ impl OpticalFlow {
         let [w, h] = self.display;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Optical flow"),
-            timestamp_writes: None,
+            timestamp_writes: timing.and_then(|t| t.compute_writes("FG optical flow")),
         });
         let mut run = |pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, x, y, z| {
             pass.set_pipeline(pipeline);
@@ -618,7 +620,7 @@ pub(super) mod tests {
         reset: bool,
     ) {
         let mut encoder = device.create_command_encoder(&Default::default());
-        flow.dispatch(device, queue, &mut encoder, color, None, reset);
+        flow.dispatch(device, queue, &mut encoder, color, None, reset, None);
         queue.submit([encoder.finish()]);
     }
 

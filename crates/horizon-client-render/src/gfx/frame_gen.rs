@@ -326,13 +326,14 @@ impl FrameGen {
     }
 
     /// Copy this frame's world onto `screen` for the real frame, or the made frame's
-    /// (`made`, after `generate`).
+    /// (`made`, after `generate`); timed as "FG copy".
     pub fn show_world(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         post: &super::world_post::Post,
         screen: &wgpu::TextureView,
         made: bool,
+        timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
         let gpu = self.gpu.as_ref().expect("world() ran this frame");
         let group = if made {
@@ -340,12 +341,14 @@ impl FrameGen {
         } else {
             &gpu.world_group
         };
-        post.finish_with(encoder, screen, group, None);
+        post.finish_as(encoder, screen, group, timing.map(|t| (t, "FG copy")));
     }
 
     /// Draw the made frame's world onto `generated`. `peak`: on the float frame, the
     /// display's peak in paper whites (`OpticalFlow::dispatch`). Returns false when there is
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
+    /// `timing`: its passes are timed as "FG motion", "FG optical flow", "FG interpolation",
+    /// "FG keep" and "FG copy".
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
@@ -356,6 +359,7 @@ impl FrameGen {
         generated: &wgpu::TextureView,
         camera: &Camera,
         peak: Option<f32>,
+        mut timing: Option<&mut super::pack_timing::PassTiming>,
     ) -> bool {
         let gpu = self.gpu.as_mut().expect("world() ran this frame");
         let reset = gpu.reset || camera.reproject.is_none();
@@ -372,9 +376,16 @@ impl FrameGen {
             camera.view_proj,
             reproject * camera.view_proj,
         );
-        let object_motion = motion.draw(device, encoder, &camera.depth);
-        gpu.flow
-            .dispatch(device, queue, encoder, &gpu.world, peak, reset);
+        let object_motion = motion.draw(device, encoder, &camera.depth, timing.as_deref_mut());
+        gpu.flow.dispatch(
+            device,
+            queue,
+            encoder,
+            &gpu.world,
+            peak,
+            reset,
+            timing.as_deref_mut(),
+        );
         gpu.interpolation.dispatch(
             device,
             queue,
@@ -393,16 +404,18 @@ impl FrameGen {
                 flow_vectors: gpu.flow.vectors(),
                 scene_change: gpu.flow.scene_change(),
             },
+            timing.as_deref_mut(),
         );
         gpu.reset = false;
+        let timing = timing.map(|t| (t, "FG copy"));
         if debug() == Some("motion") {
-            post.finish_with(encoder, generated, &post.bind(device, &object_motion), None);
+            post.finish_as(encoder, generated, &post.bind(device, &object_motion), timing);
             return true;
         }
         if reset {
-            post.finish_with(encoder, generated, &gpu.world_group, None);
+            post.finish_as(encoder, generated, &gpu.world_group, timing);
         } else {
-            post.finish_with(encoder, generated, &gpu.output_group, None);
+            post.finish_as(encoder, generated, &gpu.output_group, timing);
         }
         !reset
     }
@@ -496,8 +509,13 @@ impl super::Renderer {
         let made_onto = match peak {
             Some(_) => (view_target, target),
             None => {
-                self.frame_gen
-                    .show_world(encoder, &self.world_post, view_target, false);
+                self.frame_gen.show_world(
+                    encoder,
+                    &self.world_post,
+                    view_target,
+                    false,
+                    self.own_timing.as_mut(),
+                );
                 (&generated_view, generated)
             }
         };
@@ -510,6 +528,7 @@ impl super::Renderer {
             made_onto.0,
             camera,
             peak,
+            self.own_timing.as_mut(),
         );
         // With HDR output, a reset's world too under the debug view, which shows `generated`.
         if made || peak.is_some() && generated_only() {
@@ -520,8 +539,13 @@ impl super::Renderer {
         }
         if peak.is_some() {
             let debug = made && generated_only();
-            self.frame_gen
-                .show_world(encoder, &self.world_post, view_target, debug);
+            self.frame_gen.show_world(
+                encoder,
+                &self.world_post,
+                view_target,
+                debug,
+                self.own_timing.as_mut(),
+            );
         }
         made
     }

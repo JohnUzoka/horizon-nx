@@ -369,13 +369,15 @@ impl Interpolation {
     }
 
     /// The frame halfway between the previous dispatch's `color` and this one's, into
-    /// `output`. Keeps what it needs of this frame for the next dispatch.
+    /// `output`. Keeps what it needs of this frame for the next dispatch. `timing`: timed as
+    /// "FG interpolation", and the copy it keeps as "FG keep".
     pub fn dispatch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         inputs: &Inputs,
+        mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) {
         let color = inputs.color.texture();
         let mut reset = inputs.reset;
@@ -586,7 +588,9 @@ impl Interpolation {
         let (dx, dy) = groups_for(self.display);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Frame interpolation"),
-            timestamp_writes: None,
+            timestamp_writes: timing
+                .as_deref_mut()
+                .and_then(|t| t.compute_writes("FG interpolation")),
         });
         let mut run = |pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, (x, y)| {
             pass.set_pipeline(pipeline);
@@ -628,11 +632,15 @@ impl Interpolation {
         }
         run(&p.inpainting, &inpainting, (dx, dy));
         drop(pass);
+        let keep = timing.as_deref_mut().map(|t| (t.encoder_begin(encoder, "FG keep"), t));
         encoder.copy_texture_to_texture(
             color.as_image_copy(),
             previous_texture.as_image_copy(),
             color.size(),
         );
+        if let Some((entry, t)) = keep {
+            t.encoder_end(encoder, entry);
+        }
     }
 
     /// The interpolated frame: `display` size, `Rgba16Float`, sampled; its colour is
@@ -778,7 +786,7 @@ mod tests {
             .collect();
         for (i, (color, _)) in frames.iter().enumerate() {
             let mut encoder = device.create_command_encoder(&Default::default());
-            flow.dispatch(&device, &queue, &mut encoder, color, None, i == 0);
+            flow.dispatch(&device, &queue, &mut encoder, color, None, i == 0, None);
             interpolation.dispatch(
                 &device,
                 &queue,
@@ -797,6 +805,7 @@ mod tests {
                     flow_vectors: flow.vectors(),
                     scene_change: flow.scene_change(),
                 },
+                None,
             );
             queue.submit([encoder.finish()]);
         }

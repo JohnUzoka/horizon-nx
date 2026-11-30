@@ -253,6 +253,7 @@ impl ObjectMotion {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         depth: &wgpu::TextureView,
+        timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) -> wgpu::TextureView {
         let target = self.target.as_ref().expect("prepare() ran").1.clone();
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -289,6 +290,7 @@ impl ObjectMotion {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Frame generation motion"),
             color_attachments: &attachments,
+            timestamp_writes: timing.and_then(|t| t.writes("FG motion")),
             ..Default::default()
         });
         if !self.staged.is_empty() {
@@ -517,7 +519,7 @@ mod tests {
             motion.track(&entities, &[(0, 7), (4, 9), (8, 0), (12, 0)], DVec3::ZERO);
             motion.prepare(&device, &queue, size, projection, projection, projection);
             let mut encoder = device.create_command_encoder(&Default::default());
-            let view = motion.draw(&device, &mut encoder, &depth);
+            let view = motion.draw(&device, &mut encoder, &depth, None);
             queue.submit([encoder.finish()]);
             let texels: Vec<[f32; 4]> =
                 super::super::optical_flow::tests::read(&device, &queue, view.texture(), 8)
