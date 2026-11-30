@@ -783,6 +783,8 @@ pub struct PackPost {
     pub timing: Option<super::pack_timing::PassTiming>,
     /// `depthtex0` at the screen's centre, read back for `centerDepthSmooth`.
     center_depth: Option<super::pack_center_depth::CenterDepth>,
+    /// A program reads `centerDepthSmooth`: else `center_depth` stays `None`.
+    reads_center_depth: bool,
     /// `shaders.properties`' custom uniforms, after the frame's in `uniforms.values`.
     custom: horizon_shaders::Custom,
     atlas: Option<wgpu::TextureView>,
@@ -3237,6 +3239,12 @@ impl PackPost {
             .chain(hand.iter().map(|h| &h.0))
             .chain(&hand_water)
         };
+        // Only a program outside gbuffers and shadow reads `centerDepthSmooth` (`index_in`
+        // gives those a constant): without one the centre depth is never copied or read back.
+        let center_at = super::pack_uniforms::index("centerDepthSmooth");
+        let reads_center_depth = every_pass()
+            .flat_map(|p| std::iter::once(p).chain(&p.compute))
+            .any(|p| p.uniforms.iter().any(|u| u.0 == center_at));
         let shadow_targets = shadow_formats.map(|f| {
             let shadow_passes = || every_pass().flat_map(|p| std::iter::once(p).chain(&p.compute));
             let colors = shadow_passes().fold(0u16, |m, p| {
@@ -3525,6 +3533,7 @@ impl PackPost {
             gui_size: world.gui_size,
             timing: None,
             center_depth: None,
+            reads_center_depth,
             custom,
             atlas: world.atlas.as_ref().map(|a| a.0.clone()),
             material_maps: world.material_maps,
@@ -3660,8 +3669,12 @@ impl PackPost {
         Ok((built, jobs))
     }
 
-    /// `Renderer::finish_sequence_frame`: the centre depth the finished frame copied.
+    /// `Renderer::finish_sequence_frame`: the centre depth the finished frame copied, where the
+    /// pack reads it.
     pub fn take_center_depth(&mut self, device: &wgpu::Device) -> Result<(), String> {
+        if !self.reads_center_depth {
+            return Ok(());
+        }
         self.center_depth
             .as_mut()
             .ok_or("the shader pack copied no centre depth")?
@@ -5645,10 +5658,13 @@ impl PackPost {
         if let Some(t) = &mut self.timing {
             t.begin(device, queue);
         }
-        self.uniforms.center_depth_raw = self
-            .center_depth
-            .get_or_insert_with(|| super::pack_center_depth::CenterDepth::new(device))
-            .collect(device);
+        self.uniforms.center_depth_raw = if self.reads_center_depth {
+            self.center_depth
+                .get_or_insert_with(|| super::pack_center_depth::CenterDepth::new(device))
+                .collect(device)
+        } else {
+            None
+        };
         self.uniforms.update(frame, inputs, size);
         // `smooth` starts on the first frame that knows the camera's biome.
         self.custom.world_frame(inputs.biome_known);

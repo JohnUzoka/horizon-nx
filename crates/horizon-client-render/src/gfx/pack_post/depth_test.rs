@@ -945,3 +945,50 @@ fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
         "foreground colour and depth survive sky",
     );
 }
+
+/// The centre depth is copied and read back only for a pack whose programs read
+/// `centerDepthSmooth`: one that doesn't records no centre-depth pass, and its screenshot
+/// sequences don't wait for one.
+#[test]
+fn the_centre_depth_is_copied_only_for_a_pack_that_reads_it() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(gpu) = Gpu::new() else {
+        return;
+    };
+    let color = gpu.texture(T::Rgba8Unorm);
+    let depth = gpu.texture(T::Depth32Float);
+    let hud = HudBatch::scratch(SIZE);
+    let frame = fixture_frame(&hud);
+    for (reads, uniform, shown) in [
+        (false, "", "0.5"),
+        (true, "uniform float centerDepthSmooth;", "centerDepthSmooth"),
+    ] {
+        let fragment = format!(
+            "#version 120\n{uniform}varying vec2 uv;\nvoid main(){{gl_FragColor=vec4({shown});}}"
+        );
+        let files = vec![
+            ("final.vsh".into(), VERTEX.into()),
+            ("final.fsh".into(), fragment),
+        ];
+        let world = World {
+            atlas: None,
+            material_maps: None,
+            lightmap: color.clone(),
+            terrain: None,
+            block_ids: &[],
+            sprite_rects: &[],
+            celestial: None,
+            gui_size: SIZE,
+            clouds: None,
+            weather: false,
+            hand: false,
+        };
+        let mut post = gpu.load(files, world, Default::default());
+        assert_eq!(post.reads_center_depth, reads);
+        gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+        assert_eq!(post.center_depth.is_some(), reads, "reads: {reads}");
+        if !reads {
+            assert_eq!(post.take_center_depth(&gpu.device), Ok(()));
+        }
+    }
+}
