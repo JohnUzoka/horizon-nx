@@ -399,6 +399,10 @@ struct Gpu {
     /// The renderer lists solid terrain's opaque quads apart (gfx.rs's `split_solid_terrain`):
     /// a one-pass terrain program gets its pipeline without the cutout test for them.
     split_solid: bool,
+    /// The blit clears colortex0 and depthtex0 before it overwrites them whole, which lets a
+    /// tiled GPU skip loading them. deko3d makes render targets without compression: there a
+    /// clear writes the whole image, and loading costs nothing, so they load instead.
+    clear_overwritten: bool,
 }
 
 /// Whether `HORIZON_SHADER_PACK_WITHOUT` (names, comma separated) names `what`: a fallback to
@@ -423,22 +427,24 @@ impl Gpu {
                 .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
             split_solid: super::split_solid_terrain(adapter.get_info().backend)
                 || forced_split_solid(),
+            clear_overwritten: !(cfg!(feature = "deko3d")
+                && adapter.get_info().backend == wgpu::Backend::Noop),
         };
         // `HORIZON_SHADER_PACK_WITHOUT=compute,indirect,fragment-storage,vertex-storage,clear` tries the
         // fallbacks on a device that has it all; `opaque-split` draws one-pass terrain's opaque
-        // quads through its own program, as elsewhere than the Switch and Metal.
-        let without = std::env::var("HORIZON_SHADER_PACK_WITHOUT").unwrap_or_default();
-        for w in without.split(',') {
-            match w.trim() {
-                "compute" => gpu.compute = false,
-                "indirect" => gpu.indirect = false,
-                "fragment-storage" => gpu.fragment_storage = false,
-                "vertex-storage" => gpu.vertex_storage = false,
-                "clear" => gpu.clear = false,
-                "opaque-split" => gpu.split_solid = false,
-                _ => {}
-            }
+        // quads through its own program, as elsewhere than the Switch and Metal; `blit-load`
+        // clears what the blit overwrites on deko3d too.
+        for (name, has) in [
+            ("compute", &mut gpu.compute),
+            ("indirect", &mut gpu.indirect),
+            ("fragment-storage", &mut gpu.fragment_storage),
+            ("vertex-storage", &mut gpu.vertex_storage),
+            ("clear", &mut gpu.clear),
+            ("opaque-split", &mut gpu.split_solid),
+        ] {
+            *has &= !without(name);
         }
+        gpu.clear_overwritten |= without("blit-load");
         gpu
     }
 
@@ -5827,14 +5833,21 @@ impl PackPost {
             self.blit_group = Some(([world.clone(), world_depth.clone()], group));
         }
         if let Some(blit) = &self.blit {
-            // The blit leaves a three-channel colortex0's alpha at the 1 it starts with.
-            let world_ops = if self.rgb & 1 != 0 {
-                wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                }
+            // The blit writes every pixel of colortex0 and depthtex0: they are cleared first only
+            // where that saves loading them (`Gpu::clear_overwritten`).
+            let (overwritten, overwritten_depth) = if self.gpu.clear_overwritten {
+                (overwrite.load, wgpu::LoadOp::Clear(1.0))
             } else {
-                overwrite
+                (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
+            };
+            // The blit leaves a three-channel colortex0's alpha at the 1 it starts with.
+            let world_ops = wgpu::Operations {
+                load: if self.rgb & 1 != 0 {
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                } else {
+                    overwritten
+                },
+                store: wgpu::StoreOp::Store,
             };
             let mut attachments = vec![if holds_floats(self.formats[0]) {
                 attach(view(self.main, 0, false).expect("colortex0"), world_ops)
@@ -5855,7 +5868,7 @@ impl PackPost {
                     wgpu::RenderPassDepthStencilAttachment {
                         view: &targets.depth,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
+                            load: overwritten_depth,
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
