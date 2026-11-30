@@ -396,10 +396,6 @@ pub enum FrameGeneration {
 }
 impl FrameGeneration {
     pub const ALL: [FrameGeneration; 2] = [FrameGeneration::Off, FrameGeneration::Fsr31];
-    /// Whether this build offers frame generation. The Switch doesn't (docs/switch.md): its GPU
-    /// spent 70-82 ms a frame on FSR 3.1's passes under NVK, several real frames for each one
-    /// made, and Horizon for Switch 0.3.0 closed when it was turned on (horizon-nx#13).
-    pub const AVAILABLE: bool = !cfg!(target_os = "horizon");
     pub fn name(self) -> &'static str {
         match self {
             FrameGeneration::Off => "off",
@@ -412,11 +408,10 @@ impl FrameGeneration {
             FrameGeneration::Fsr31 => "FSR 3.1",
         }
     }
-    /// A saved `fsr3.1` reads as Off where frame generation isn't offered.
     fn parse(s: &str) -> Self {
         Self::ALL
             .into_iter()
-            .find(|f| f.name() == s && Self::AVAILABLE)
+            .find(|f| f.name() == s)
             .unwrap_or_default()
     }
 }
