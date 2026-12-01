@@ -396,6 +396,10 @@ pub enum FrameGeneration {
 }
 impl FrameGeneration {
     pub const ALL: [FrameGeneration; 2] = [FrameGeneration::Off, FrameGeneration::Fsr31];
+    /// Whether this build offers frame generation. The Switch doesn't (docs/switch.md): on deko3d
+    /// FSR 3.1's optical flow and interpolation took ~150 ms a frame (about 6 real frames a
+    /// second, rc033), and under NVK 70-82 ms.
+    pub const AVAILABLE: bool = !cfg!(target_os = "horizon");
     pub fn name(self) -> &'static str {
         match self {
             FrameGeneration::Off => "off",
@@ -408,10 +412,11 @@ impl FrameGeneration {
             FrameGeneration::Fsr31 => "FSR 3.1",
         }
     }
+    /// A saved `fsr3.1` reads as Off where frame generation isn't offered.
     fn parse(s: &str) -> Self {
         Self::ALL
             .into_iter()
-            .find(|f| f.name() == s)
+            .find(|f| f.name() == s && Self::AVAILABLE)
             .unwrap_or_default()
     }
 }

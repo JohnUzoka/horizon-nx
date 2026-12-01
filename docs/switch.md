@@ -58,27 +58,18 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
   deko3d.
 - **GPU Culling is unavailable.** It needs count draws (`MULTI_DRAW_INDIRECT_COUNT`), which the
   backend doesn't offer, so the render thread's walk decides what is drawn (`gpu_culling::supported`).
-- **Frame Generation (FSR 3.1) is offered, off by default.** 0.3.1 removed it on the strength of an
-  NVK measurement (its passes cost 70-82 ms a frame there) and a 0.3.0 crash that was the GPU
-  out-of-memory abort, which the backend now reports as an error instead. Players on 0.3.0 had
-  ~30 real fps shown as ~60 with it; 0.3.2 offers it again. Its cost on deko3d is still unmeasured.
-  - It never runs over a shader pack's post passes; while a pack runs, or with it off, it keeps
-    none of its video memory (about 100 MB at 1280x720 and 100%: six 1280x720 frames for the
-    present thread, two world targets, the optical flow's and the interpolation's targets, and
-    ~51 bytes per render pixel). Where there is no room for them it logs
-    `video memory is full; frame generation is off ...` once and stays off.
-  - `HORIZON_GPU_PASSES=on` times its passes: `FG motion`, `FG optical flow`, `FG interpolation`
-    and `FG copy` (the world and the made frame copied onto the frames). The made frame's hand
-    and HUD and the present thread's copies to the swapchain are not timed.
-  - The interpolation clears its vector fields with a pass and reads the last frame's world from a
-    second target, so no copy-engine work (and its full barriers) comes between its passes, as
-    recomp-nx found for FSR 3.1 on deko3d (fnxf_xiii's `fsr3.cpp`).
-  - `HORIZON_FRAMEGEN_PACING=fifo` in `env.txt` presents the real frame right after the made one
-    (Fifo shows each for a refresh at least) instead of half a real frame later (`sleep`, the
-    default): on deko3d's single queue the sleeping present thread's real frame can be queued
-    behind the next frame's work. Either value logs, every 5 s, the share of real frames queued
-    that way, the acquire waits and the made-to-real gap
-    (`Horizon: frame generation pacing (...)`).
+- **Frame Generation is unavailable.** Video Settings doesn't offer it on the Switch, and a saved
+  `frameGeneration:fsr3.1` reads as off (`FrameGeneration::AVAILABLE`). Measured on deko3d (rc033,
+  no pack, 1280x720): `FG optical flow` 77.8 ms and `FG interpolation` 73.2 ms a frame, so the game
+  drew about 6 real frames a second; under NVK its passes cost 70-82 ms. The 0.3.0 abort with it on
+  was its compute passes needing more scratch than the queue had (0x1a00 bytes a warp against
+  deko3d's default 2 KiB), fixed in the backend (16 KiB a warp, `bridge.c` `dkp_open`).
+  - Its code keeps the deko3d work from 2026-11-30, for when its passes get cheap enough: it frees
+    its video memory (~100 MB at 1280x720) while off or under a shader pack and turns itself off
+    when there's no room; `HORIZON_GPU_PASSES=on` times `FG motion`, `FG optical flow`,
+    `FG interpolation` and `FG copy`; its clears are a pass and the last frame's world is a second
+    target (no copy-engine work between its passes, as recomp-nx found for FSR 3.1 on deko3d);
+    `HORIZON_FRAMEGEN_PACING=fifo|sleep` picks and logs the real frame's pacing.
 - **A GPU memory block that doesn't fit is an error, not an abort.** deko3d's release library aborts
   the process when a memory block can't be allocated (LIBNX ABORT 2359-0003: module 359,
   `DkResult_OutOfMemory`), so the backend allocates each block's memory itself and reports a
