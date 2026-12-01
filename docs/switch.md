@@ -62,6 +62,23 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
   NVK measurement (its passes cost 70-82 ms a frame there) and a 0.3.0 crash that was the GPU
   out-of-memory abort, which the backend now reports as an error instead. Players on 0.3.0 had
   ~30 real fps shown as ~60 with it; 0.3.2 offers it again. Its cost on deko3d is still unmeasured.
+  - It never runs over a shader pack's post passes; while a pack runs, or with it off, it keeps
+    none of its video memory (about 100 MB at 1280x720 and 100%: six 1280x720 frames for the
+    present thread, two world targets, the optical flow's and the interpolation's targets, and
+    ~51 bytes per render pixel). Where there is no room for them it logs
+    `video memory is full; frame generation is off ...` once and stays off.
+  - `HORIZON_GPU_PASSES=on` times its passes: `FG motion`, `FG optical flow`, `FG interpolation`
+    and `FG copy` (the world and the made frame copied onto the frames). The made frame's hand
+    and HUD and the present thread's copies to the swapchain are not timed.
+  - The interpolation clears its vector fields with a pass and reads the last frame's world from a
+    second target, so no copy-engine work (and its full barriers) comes between its passes, as
+    recomp-nx found for FSR 3.1 on deko3d (fnxf_xiii's `fsr3.cpp`).
+  - `HORIZON_FRAMEGEN_PACING=fifo` in `env.txt` presents the real frame right after the made one
+    (Fifo shows each for a refresh at least) instead of half a real frame later (`sleep`, the
+    default): on deko3d's single queue the sleeping present thread's real frame can be queued
+    behind the next frame's work. Either value logs, every 5 s, the share of real frames queued
+    that way, the acquire waits and the made-to-real gap
+    (`Horizon: frame generation pacing (...)`).
 - **A GPU memory block that doesn't fit is an error, not an abort.** deko3d's release library aborts
   the process when a memory block can't be allocated (LIBNX ABORT 2359-0003: module 359,
   `DkResult_OutOfMemory`), so the backend allocates each block's memory itself and reports a

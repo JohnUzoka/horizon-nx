@@ -159,8 +159,8 @@ impl Run {
     }
 
     /// One frame: `pixels` drawn onto the world at the screen's size, and the made frame's
-    /// world onto `made`. Whether there is a made frame.
-    fn frame(&mut self, pixels: &[[f32; 4]], made: &wgpu::TextureView) -> bool {
+    /// world onto `made`. Whether there is a made frame (`FrameGen::generate`).
+    fn frame(&mut self, pixels: &[[f32; 4]], made: &wgpu::TextureView) -> Option<bool> {
         let (device, queue) = (&self.device, &self.queue);
         let world = self.fg.world(device, &self.post, &self.config, FLOAT);
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -175,11 +175,50 @@ impl Run {
             made,
             &self.camera,
             Some(PEAK),
+            None,
         );
         queue.submit([encoder.finish()]);
+        // As `FrameGen::present` does once the frame is handed over.
+        self.fg.next_world();
         self.camera.reproject = Some(Mat4::IDENTITY);
         made
     }
+}
+
+/// No room for its targets at the render size, made on its first frame (#13624): no made frame,
+/// no panic, and once the frame is drawn frame generation keeps nothing it made and stays off.
+#[test]
+fn no_room_for_its_targets_turns_frame_generation_off() {
+    let Some(mut run) = Run::new() else {
+        return;
+    };
+    let made = texture(&run.device, FLOAT);
+    let made_view = made.create_view(&Default::default());
+    crate::gfx::frame_targets::NO_ROOM.set(1);
+    assert_eq!(run.frame(&light([0, 0]), &made_view), None);
+    assert!(run.fg.no_room);
+    run.fg.drop_made();
+    assert!(run.fg.gpu.is_none() && run.fg.motion.is_none());
+    run.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+}
+
+/// Released (turned off, a shader pack on), it keeps none of its video memory, and makes it
+/// again when it runs again, from a reset.
+#[test]
+fn released_frame_generation_keeps_nothing_and_starts_again() {
+    let Some(mut run) = Run::new() else {
+        return;
+    };
+    let made = texture(&run.device, FLOAT);
+    let made_view = made.create_view(&Default::default());
+    let still = light([0, 0]);
+    assert_eq!(run.frame(&still, &made_view), Some(false));
+    run.fg.release();
+    assert!(run.fg.gpu.is_none() && run.fg.motion.is_none());
+    let atlas = of::upload(&run.device, &run.queue, [1, 1], &[0; 4]);
+    (run.fg).track_entities(&run.device, &atlas, &[], &[], glam::DVec3::ZERO);
+    assert_eq!(run.frame(&still, &made_view), Some(false));
+    assert_eq!(run.frame(&still, &made_view), Some(true));
 }
 
 /// A highlight at 8 times paper white among primaries, moving 4 pixels: the made frame has
@@ -198,7 +237,7 @@ fn a_made_frame_of_the_float_frame_keeps_its_light_and_lands_halfway() {
         run.frame(&still, &made_view);
     }
     let moved = light([4, 0]);
-    assert!(run.frame(&moved, &made_view));
+    assert_eq!(run.frame(&moved, &made_view), Some(true));
     let got = read_float(&run.device, &run.queue, &made);
     assert!(
         got.iter().flatten().all(|v| v.is_finite() && *v >= 0.0),

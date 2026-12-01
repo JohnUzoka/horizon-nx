@@ -22,7 +22,7 @@ use glam::{DMat4, DVec3, Mat4};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -92,10 +92,12 @@ struct Gpu {
     format: wgpu::TextureFormat,
     flow: optical_flow::OpticalFlow,
     interpolation: interpolation::Interpolation,
-    /// This frame's world at the screen's size, and bindings that copy it or the
-    /// interpolation's output (`Post::finish_with`).
-    world: wgpu::TextureView,
-    world_group: wgpu::BindGroup,
+    /// The world at the screen's size, this frame's (`current`) and the last one's in turn,
+    /// which the interpolation reads as the previous frame instead of a copy; and bindings
+    /// that copy each or the interpolation's output (`Post::finish_with`).
+    worlds: [wgpu::TextureView; 2],
+    world_groups: [wgpu::BindGroup; 2],
+    current: usize,
     output_group: wgpu::BindGroup,
     /// The next interpolation has no previous frame.
     reset: bool,
@@ -150,10 +152,28 @@ impl FrameGen {
     /// is off until the surface is configured again.
     pub(super) fn out_of_room(&mut self) {
         self.stop();
+        self.drop_made();
+    }
+
+    /// `out_of_room` but for the present thread, which shows the frame being drawn: the next
+    /// frame finds it `no_room` and stops it.
+    pub(super) fn drop_made(&mut self) {
+        self.forget();
+        self.no_room = true;
+    }
+
+    /// Stopped for longer than a menu: turned off, or a shader pack's passes or a native
+    /// pipeline draw the frame. What it made goes (~60 MB at 1280x720, and the targets at
+    /// the render size), to be made again if it runs again.
+    pub(super) fn release(&mut self) {
+        self.stop();
+        self.forget();
+    }
+
+    fn forget(&mut self) {
         self.gpu = None;
         self.offscreen_generated = None;
         self.motion = None;
-        self.no_room = true;
     }
 
     /// Ends frame generation's frames and present thread: before the surface is
@@ -291,61 +311,69 @@ impl FrameGen {
             .as_ref()
             .is_none_or(|g| g.size != size || g.format != format)
         {
-            let world = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Frame generation world"),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    // COPY_SRC: the interpolation keeps it as the previous frame.
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default());
+            let world = || {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Frame generation world"),
+                        size: wgpu::Extent3d {
+                            width: size[0],
+                            height: size[1],
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let worlds = [world(), world()];
             let interpolation = interpolation::Interpolation::new(device, size);
             self.gpu = Some(Gpu {
                 size,
                 format,
                 flow: optical_flow::OpticalFlow::new(device, size),
-                world_group: post.bind(device, &world),
+                world_groups: worlds.each_ref().map(|w| post.bind(device, w)),
                 output_group: post.bind(device, interpolation.output()),
                 interpolation,
-                world,
+                worlds,
+                current: 0,
                 reset: true,
             });
         }
-        self.gpu.as_ref().expect("made above").world.clone()
+        let gpu = self.gpu.as_ref().expect("made above");
+        gpu.worlds[gpu.current].clone()
     }
 
     /// Copy this frame's world onto `screen` for the real frame, or the made frame's
-    /// (`made`, after `generate`).
+    /// (`made`, after `generate`); timed as "FG copy".
     pub fn show_world(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         post: &super::world_post::Post,
         screen: &wgpu::TextureView,
         made: bool,
+        timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
         let gpu = self.gpu.as_ref().expect("world() ran this frame");
         let group = if made {
             &gpu.output_group
         } else {
-            &gpu.world_group
+            &gpu.world_groups[gpu.current]
         };
-        post.finish_with(encoder, screen, group, None);
+        post.finish_as(encoder, screen, group, timing.map(|t| (t, "FG copy")));
     }
 
     /// Draw the made frame's world onto `generated`. `peak`: on the float frame, the
     /// display's peak in paper whites (`OpticalFlow::dispatch`). Returns false when there is
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
+    /// `None` where there was no room for its targets at the render size (#13624): nothing is
+    /// drawn, and `no_room` is set.
+    /// `timing`: its passes are timed as "FG motion", "FG optical flow", "FG interpolation"
+    /// and "FG copy".
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
@@ -356,7 +384,8 @@ impl FrameGen {
         generated: &wgpu::TextureView,
         camera: &Camera,
         peak: Option<f32>,
-    ) -> bool {
+        mut timing: Option<&mut super::pack_timing::PassTiming>,
+    ) -> Option<bool> {
         let gpu = self.gpu.as_mut().expect("world() ran this frame");
         let reset = gpu.reset || camera.reproject.is_none();
         let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
@@ -364,6 +393,24 @@ impl FrameGen {
             .motion
             .as_mut()
             .expect("track_entities() ran this frame");
+        // Made when the render size changes, apart from the frame's own (the frame's are made
+        // before it is drawn, `frame_targets::made`): what found no room is dropped, never kept.
+        let missing = super::frame_targets::made(
+            device,
+            super::frame_targets::Kind::FrameGeneration,
+            || {
+                (
+                    motion.missing(device, camera.render_size),
+                    (gpu.interpolation).missing(device, camera.render_size),
+                )
+            },
+        );
+        let Some((motion_missing, interpolation_missing)) = missing else {
+            self.no_room = true;
+            return None;
+        };
+        motion.keep(motion_missing);
+        gpu.interpolation.keep(interpolation_missing);
         motion.prepare(
             device,
             queue,
@@ -372,15 +419,25 @@ impl FrameGen {
             camera.view_proj,
             reproject * camera.view_proj,
         );
-        let object_motion = motion.draw(device, encoder, &camera.depth);
-        gpu.flow
-            .dispatch(device, queue, encoder, &gpu.world, peak, reset);
+        let object_motion = motion.draw(device, encoder, &camera.depth, timing.as_deref_mut());
+        let (world, previous) = (&gpu.worlds[gpu.current], &gpu.worlds[1 - gpu.current]);
+        let world_group = &gpu.world_groups[gpu.current];
+        gpu.flow.dispatch(
+            device,
+            queue,
+            encoder,
+            world,
+            peak,
+            reset,
+            timing.as_deref_mut(),
+        );
         gpu.interpolation.dispatch(
             device,
             queue,
             encoder,
             &interpolation::Inputs {
-                color: &gpu.world,
+                color: world,
+                previous,
                 depth: &camera.depth,
                 render_size: camera.render_size,
                 jitter: camera.jitter,
@@ -393,18 +450,26 @@ impl FrameGen {
                 flow_vectors: gpu.flow.vectors(),
                 scene_change: gpu.flow.scene_change(),
             },
+            timing.as_deref_mut(),
         );
-        gpu.reset = false;
+        let timing = timing.map(|t| (t, "FG copy"));
         if debug() == Some("motion") {
-            post.finish_with(encoder, generated, &post.bind(device, &object_motion), None);
-            return true;
-        }
-        if reset {
-            post.finish_with(encoder, generated, &gpu.world_group, None);
+            post.finish_as(encoder, generated, &post.bind(device, &object_motion), timing);
+        } else if reset {
+            post.finish_as(encoder, generated, world_group, timing);
         } else {
-            post.finish_with(encoder, generated, &gpu.output_group, None);
+            post.finish_as(encoder, generated, &gpu.output_group, timing);
         }
-        !reset
+        gpu.reset = false;
+        Some(!reset || debug() == Some("motion"))
+    }
+
+    /// The frame is handed over (`present`): its world becomes the previous one, and the next
+    /// frame draws into the other.
+    fn next_world(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.current = 1 - gpu.current;
+        }
     }
 
     /// The present thread presented a frame.
@@ -417,6 +482,7 @@ impl FrameGen {
     /// Hand this frame's pair to the present thread, after the frame's submission: the
     /// made frame (when `made`) goes first.
     pub fn present(&mut self, real: wgpu::Texture, generated: wgpu::Texture, made: bool) {
+        self.next_world();
         let now = Instant::now();
         if let Some(last) = self.last {
             // A real frame's time, smoothed: the made frame shows for half of it.
@@ -430,32 +496,28 @@ impl FrameGen {
             self.made_share = Some(self.made as f32 / self.real as f32);
             (self.real, self.made, self.shown_since) = (0, 0, now);
         }
-        let Some(send) = self.presenter.as_ref().and_then(|p| p.send.as_ref()) else {
+        let Some(presenter) = self.presenter.as_ref() else {
             return;
         };
-        let pair = if generated_only() {
-            Pair {
-                first: None,
-                second: generated,
-                spare: Some(real),
-                interval: self.interval,
-            }
-        } else if made {
-            Pair {
-                first: Some(generated),
-                second: real,
-                spare: None,
-                interval: self.interval,
-            }
-        } else {
-            Pair {
-                first: None,
-                second: real,
-                spare: Some(generated),
-                interval: self.interval,
-            }
+        let Some(send) = presenter.send.as_ref() else {
+            return;
         };
-        let _ = send.send(pair);
+        // This frame is submitted: what the present thread submits from here on goes behind it.
+        let index = presenter.handed.fetch_add(1, Ordering::Relaxed) + 1;
+        let (first, second, spare) = if generated_only() {
+            (None, generated, Some(real))
+        } else if made {
+            (Some(generated), real, None)
+        } else {
+            (None, real, Some(generated))
+        };
+        let _ = send.send(Pair {
+            first,
+            second,
+            spare,
+            interval: self.interval,
+            index,
+        });
     }
 }
 
@@ -463,7 +525,9 @@ impl super::Renderer {
     /// Frame generation's part of a frame once the world is drawn (`scaled`): the world at the
     /// screen's size becomes the real frame's on `view_target` (`target`'s), and the made
     /// frame is drawn onto `generated`, the hand and HUD over it (`overlay`) as over the real
-    /// one. Returns whether there is a made frame.
+    /// one. Returns whether there is a made frame. Where its targets at the render size found
+    /// no room, there is none, and nothing it made is kept once the frame is drawn
+    /// (`FrameGen::drop_made`): this frame's real one is still shown.
     ///
     /// With HDR output the made frame's world is light, as the real one's: it takes the frame
     /// first and goes through the same passes, the tone curve, the HUD's layer and the last
@@ -496,13 +560,18 @@ impl super::Renderer {
         let made_onto = match peak {
             Some(_) => (view_target, target),
             None => {
-                self.frame_gen
-                    .show_world(encoder, &self.world_post, view_target, false);
+                self.frame_gen.show_world(
+                    encoder,
+                    &self.world_post,
+                    view_target,
+                    false,
+                    self.own_timing.as_mut(),
+                );
                 (&generated_view, generated)
             }
         };
         let (device, queue) = (&self.device, &self.queue);
-        let made = self.frame_gen.generate(
+        let outcome = self.frame_gen.generate(
             device,
             queue,
             encoder,
@@ -510,7 +579,9 @@ impl super::Renderer {
             made_onto.0,
             camera,
             peak,
+            self.own_timing.as_mut(),
         );
+        let made = outcome == Some(true);
         // With HDR output, a reset's world too under the debug view, which shows `generated`.
         if made || peak.is_some() && generated_only() {
             self.draw_overlay(encoder, frame, made_onto.0, made_onto.1, overlay);
@@ -520,8 +591,16 @@ impl super::Renderer {
         }
         if peak.is_some() {
             let debug = made && generated_only();
-            self.frame_gen
-                .show_world(encoder, &self.world_post, view_target, debug);
+            self.frame_gen.show_world(
+                encoder,
+                &self.world_post,
+                view_target,
+                debug,
+                self.own_timing.as_mut(),
+            );
+        }
+        if outcome.is_none() {
+            self.frame_gen.drop_made();
         }
         made
     }
@@ -563,12 +642,96 @@ fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Te
 }
 
 /// One real frame's frames for the present thread: `first` (the made frame) now,
-/// `second` (the real one) half an `interval` later; `spare` goes straight back.
+/// `second` (the real one) half an `interval` later; `spare` goes straight back. `index`:
+/// the pair's number, counted as `Presenter::handed` counts.
 struct Pair {
     first: Option<wgpu::Texture>,
     second: wgpu::Texture,
     spare: Option<wgpu::Texture>,
     interval: Duration,
+    index: u64,
+}
+
+/// `HORIZON_FRAMEGEN_PACING` (env.txt on the Switch), for a console A/B of how the real frame
+/// follows the made one. Either value also logs what the present thread saw every 5 s
+/// (`PacingLog`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pacing {
+    /// `sleep`, and unset (without the log): the real frame is presented half a real frame
+    /// after the made one.
+    Sleep,
+    /// `fifo`: right after it. With Fifo the display shows each for a refresh at least, and
+    /// the copy of the real frame isn't queued behind the next frame's work, which the GPU
+    /// runs in order (deko3d's single queue) while the thread sleeps.
+    Fifo,
+}
+
+impl Pacing {
+    /// The pacing, and whether the present thread logs what it saw.
+    fn from_env() -> (Self, bool) {
+        Self::parse(std::env::var("HORIZON_FRAMEGEN_PACING").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> (Self, bool) {
+        match value {
+            Some("fifo") => (Pacing::Fifo, true),
+            Some("sleep") => (Pacing::Sleep, true),
+            Some(other) => {
+                log::warn!("Horizon: HORIZON_FRAMEGEN_PACING={other}: fifo or sleep");
+                (Pacing::Sleep, false)
+            }
+            None => (Pacing::Sleep, false),
+        }
+    }
+}
+
+/// What the present thread saw since the last log, under `HORIZON_FRAMEGEN_PACING`.
+#[derive(Default)]
+struct PacingLog {
+    since: Option<Instant>,
+    pairs: u32,
+    made: u32,
+    /// Real frames copied after the renderer had handed over the next pair: their copy and
+    /// present are queued behind that frame's work.
+    behind: u32,
+    /// Milliseconds the acquires of made and of real frames waited, and from the made
+    /// frame's present to the real one's.
+    acquire_made: Vec<f32>,
+    acquire_real: Vec<f32>,
+    made_to_real: Vec<f32>,
+}
+
+impl PacingLog {
+    fn log_if_due(&mut self, pacing: Pacing) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        if now - since < Duration::from_secs(5) || self.pairs == 0 {
+            return;
+        }
+        let median = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let max = |v: &[f32]| v.iter().copied().fold(0.0, f32::max);
+        log::info!(
+            "Horizon: frame generation pacing ({pacing:?}) over {:.1} s: {} real, {} made; real \
+             frames queued behind the next frame: {:.0}%; acquire wait p50/max made {:.1}/{:.1} \
+             ms, real {:.1}/{:.1} ms; made to real present p50 {:.1} ms",
+            (now - since).as_secs_f32(),
+            self.pairs,
+            self.made,
+            100.0 * self.behind as f32 / self.pairs as f32,
+            median(&mut self.acquire_made),
+            max(&self.acquire_made),
+            median(&mut self.acquire_real),
+            max(&self.acquire_real),
+            median(&mut self.made_to_real),
+        );
+        *self = Self {
+            since: Some(now),
+            ..Self::default()
+        };
+    }
 }
 
 /// Whether the present thread may call `Window::pre_present_notify`.
@@ -591,6 +754,8 @@ struct Presenter {
     failed: Arc<AtomicBool>,
     /// A frame was presented.
     shown: Arc<AtomicBool>,
+    /// Pairs handed over, each after its frame was submitted.
+    handed: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -614,12 +779,17 @@ impl Presenter {
         let failed_here = failed.clone();
         let shown = Arc::new(AtomicBool::new(false));
         let shown_here = shown.clone();
+        let handed = Arc::new(AtomicU64::new(0));
+        let handed_here = handed.clone();
+        let (pacing, logged) = Pacing::from_env();
         let thread = thread::Builder::new()
             .name("Frame generation present".into())
             .spawn(move || {
+                // How long the acquire waited, and the pairs handed over when its copy was
+                // submitted (the frames it is queued behind).
                 let show = |texture: &wgpu::Texture| {
                     if failed_here.load(Ordering::Relaxed) {
-                        return;
+                        return (Duration::ZERO, 0);
                     }
                     // Anything but a frame (outdated, lost, occluded...): the renderer
                     // stops this thread and acquires itself, handling it as it does
@@ -627,6 +797,7 @@ impl Presenter {
                     // This runs off the main thread. On macOS the Metal acquire must
                     // not call into AppKit here, and `nextDrawable` must be able to
                     // time out: the main thread waits on this thread for targets.
+                    let acquiring = Instant::now();
                     let target = match surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(t) => t,
                         wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
@@ -635,38 +806,61 @@ impl Presenter {
                         }
                         _ => {
                             failed_here.store(true, Ordering::Relaxed);
-                            return;
+                            return (acquiring.elapsed(), 0);
                         }
                     };
+                    let waited = acquiring.elapsed();
                     let mut encoder = device.create_command_encoder(&Default::default());
                     encoder.copy_texture_to_texture(
                         texture.as_image_copy(),
                         target.texture.as_image_copy(),
                         target.texture.size(),
                     );
+                    let handed = handed_here.load(Ordering::Relaxed);
                     queue.submit([encoder.finish()]);
                     if notify_before_present(vsync) {
                         window.pre_present_notify();
                     }
                     queue.present(target);
                     shown_here.store(true, Ordering::Relaxed);
+                    (waited, handed)
                 };
+                let mut seen = PacingLog::default();
+                let ms = |d: Duration| d.as_secs_f32() * 1000.0;
                 while let Ok(pair) = receive.recv() {
+                    let mut made_shown = None;
                     if let Some(first) = pair.first {
                         let shown = Instant::now();
-                        show(&first);
+                        let (waited, _) = show(&first);
                         let _ = give.send(first);
+                        made_shown = Some(Instant::now());
+                        if logged {
+                            seen.made += 1;
+                            seen.acquire_made.push(ms(waited));
+                        }
                         // ponytail: sleep pacing; a spin for the last half millisecond
                         // if it shows uneven on some systems.
                         let due = shown + pair.interval / 2;
-                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        if pacing == Pacing::Sleep
+                            && let Some(wait) = due.checked_duration_since(Instant::now())
+                        {
                             thread::sleep(wait);
                         }
                     }
-                    show(&pair.second);
+                    let (waited, handed) = show(&pair.second);
+                    let behind = handed > pair.index;
                     let _ = give.send(pair.second);
                     if let Some(spare) = pair.spare {
                         let _ = give.send(spare);
+                    }
+                    if logged {
+                        seen.pairs += 1;
+                        seen.behind += u32::from(behind);
+                        seen.acquire_real.push(ms(waited));
+                        if let Some(at) = made_shown {
+                            seen.made_to_real.push(ms(at.elapsed()));
+                        }
+                        seen.log_if_due(pacing);
                     }
                 }
             })
@@ -677,6 +871,7 @@ impl Presenter {
             free,
             failed,
             shown,
+            handed,
             thread: Some(thread),
         }
     }
@@ -707,6 +902,33 @@ mod tests {
             pos: pos.into(),
             ..bytemuck::Zeroable::zeroed()
         }
+    }
+
+    /// `HORIZON_FRAMEGEN_PACING`: unset keeps the sleep without a log; either value logs.
+    #[test]
+    fn pacing_reads_fifo_or_sleep() {
+        assert_eq!(Pacing::parse(None), (Pacing::Sleep, false));
+        assert_eq!(Pacing::parse(Some("sleep")), (Pacing::Sleep, true));
+        assert_eq!(Pacing::parse(Some("fifo")), (Pacing::Fifo, true));
+        assert_eq!(Pacing::parse(Some("vsync")), (Pacing::Sleep, false));
+    }
+
+    /// The pacing log starts over once it has logged, and not before 5 s.
+    #[test]
+    fn the_pacing_log_starts_over_after_logging() {
+        let mut seen = PacingLog {
+            pairs: 3,
+            made: 3,
+            behind: 1,
+            acquire_made: vec![1.0, 3.0, 2.0],
+            ..PacingLog::default()
+        };
+        seen.log_if_due(Pacing::Fifo);
+        assert_eq!(seen.pairs, 3);
+        seen.since = Some(Instant::now() - Duration::from_secs(6));
+        seen.log_if_due(Pacing::Fifo);
+        assert_eq!((seen.pairs, seen.made, seen.behind), (0, 0, 0));
+        assert!(seen.acquire_made.is_empty() && seen.since.is_some());
     }
 
     /// macOS must not hop to the main queue from the present thread. That hop is

@@ -43,8 +43,11 @@ use glam::Mat4;
 pub struct Inputs<'a> {
     /// This frame's colour without the hand and HUD: `display` size, a filterable
     /// float texture (gamma-encoded RGB: the swapchain's values, or the float frame's light
-    /// past 1, which the blend keeps) that can be copied from.
+    /// past 1, which the blend keeps).
     pub color: &'a wgpu::TextureView,
+    /// The last dispatch's `color` (`PREVIOUS_INTERPOLATION_SOURCE`), as it was: the caller
+    /// alternates two, instead of a copy (a full barrier each way on deko3d).
+    pub previous: &'a wgpu::TextureView,
     /// This frame's depth: `Depth32Float` at `render_size`, reversed (1 at the near
     /// plane, 0 at the far one), finite, jittered by `jitter`.
     pub depth: &'a wgpu::TextureView,
@@ -94,6 +97,7 @@ const GAME_LEVELS: u32 = 11;
 const INPAINTING_LEVELS: u32 = 10;
 
 struct Pipelines {
+    clear: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
     setup: wgpu::ComputePipeline,
     reconstruct_previous_depth: wgpu::ComputePipeline,
@@ -143,8 +147,13 @@ pub struct Interpolation {
     interpolated: wgpu::TextureView,
     output: wgpu::TextureView,
     inpainting_pyramid: Pyramid,
-    /// The last dispatch's colour (`PREVIOUS_INTERPOLATION_SOURCE`), made on the first.
-    previous: Option<wgpu::Texture>,
+    render: Option<RenderTargets>,
+    /// `keep` took something new: the next dispatch has no previous frame.
+    fresh: bool,
+}
+
+/// `Interpolation::missing`'s: what a dispatch needs made.
+pub struct Missing {
     render: Option<RenderTargets>,
 }
 
@@ -177,7 +186,9 @@ fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(4),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        // Cleared by `clear_pass`, never copied to: no copy on deko3d's copy engine, and no full
+        // barrier for one between the frame's passes.
+        usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     })
 }
@@ -320,6 +331,7 @@ impl Interpolation {
         Self {
             display,
             pipelines: Pipelines {
+                clear: pipeline("clear_pass"),
                 prepare: pipeline("prepare_pass"),
                 setup: pipeline("setup_pass"),
                 reconstruct_previous_depth: pipeline("reconstruct_previous_depth_pass"),
@@ -363,50 +375,44 @@ impl Interpolation {
                 display,
                 INPAINTING_LEVELS,
             ),
-            previous: None,
             render: None,
+            fresh: false,
         }
     }
 
-    /// The frame halfway between the previous dispatch's `color` and this one's, into
-    /// `output`. Keeps what it needs of this frame for the next dispatch.
+    /// What a dispatch at `render_size` needs that isn't made yet: the targets at the render
+    /// size. Made apart so that frame generation can do without them where there is no room
+    /// (`FrameGen::generate`); `keep` takes them.
+    pub fn missing(&self, device: &wgpu::Device, render_size: [u32; 2]) -> Missing {
+        let render = (self.render.as_ref())
+            .is_none_or(|r| r.size != render_size)
+            .then(|| RenderTargets::new(device, render_size));
+        Missing { render }
+    }
+
+    /// Keeps what `missing` made: anything new and the next dispatch has no previous frame.
+    pub fn keep(&mut self, missing: Missing) {
+        if let Some(render) = missing.render {
+            self.render = Some(render);
+            self.fresh = true;
+        }
+    }
+
+    /// The frame halfway between `inputs.previous` and `inputs.color`, into `output`.
+    /// `timing`: timed as "FG interpolation".
     pub fn dispatch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         inputs: &Inputs,
+        timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) {
-        let color = inputs.color.texture();
-        let mut reset = inputs.reset;
-        if self
-            .previous
-            .as_ref()
-            .is_none_or(|p| p.size() != color.size() || p.format() != color.format())
-        {
-            self.previous = Some(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Frame interpolation previous frame"),
-                size: color.size(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: color.format(),
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            }));
-            reset = true;
-        }
-        if self
-            .render
-            .as_ref()
-            .is_none_or(|r| r.size != inputs.render_size)
-        {
-            self.render = Some(RenderTargets::new(device, inputs.render_size));
-            reset = true;
-        }
-        let r = self.render.as_ref().expect("made above");
-        let previous_texture = self.previous.as_ref().expect("made above");
-        let previous = previous_texture.create_view(&Default::default());
+        let missing = self.missing(device, inputs.render_size);
+        self.keep(missing);
+        let reset = inputs.reset || std::mem::take(&mut self.fresh);
+        let r = self.render.as_ref().expect("kept above");
+        let previous = inputs.previous;
         let display = self.display.map(|v| v as i32);
         let render = inputs.render_size.map(|v| v as i32);
         let flow_size = self
@@ -445,24 +451,23 @@ impl Interpolation {
             &self.inpainting_level_params,
             &self.inpainting_pyramid.sizes,
         );
-        for b in [
-            &r.rec_prev_depth,
-            &r.rec_interp_depth,
-            &r.game_x,
-            &r.game_y,
-            &r.of_x,
-            &r.of_y,
-        ] {
-            encoder.clear_buffer(b, 0, None);
-        }
-        if reset {
-            encoder.clear_buffer(&self.counters, 0, None);
-        }
         let p = &self.pipelines;
         let params = || whole(&self.params);
         let sampler = || wgpu::BindingResource::Sampler(&self.sampler);
         let groups =
             |pipeline, entries: &[(u32, wgpu::BindingResource)]| bind(device, pipeline, entries);
+        let clear = groups(
+            &p.clear,
+            &[
+                (0, params()),
+                (9, whole(&r.rec_prev_depth)),
+                (10, whole(&r.rec_interp_depth)),
+                (13, whole(&r.game_x)),
+                (14, whole(&r.game_y)),
+                (17, whole(&r.of_x)),
+                (18, whole(&r.of_y)),
+            ],
+        );
         let prepare = groups(
             &p.prepare,
             &[
@@ -485,7 +490,7 @@ impl Interpolation {
         let colors = || {
             [
                 (3, view(inputs.color)),
-                (4, view(&previous)),
+                (4, view(previous)),
                 (1, sampler()),
             ]
         };
@@ -586,13 +591,14 @@ impl Interpolation {
         let (dx, dy) = groups_for(self.display);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Frame interpolation"),
-            timestamp_writes: None,
+            timestamp_writes: timing.and_then(|t| t.compute_writes("FG interpolation")),
         });
         let mut run = |pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, (x, y)| {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(x, y, 1);
         };
+        run(&p.clear, &clear, (rx, ry));
         run(&p.prepare, &prepare, (rx, ry));
         run(&p.setup, &setup, (1, 1));
         if !reset {
@@ -628,11 +634,6 @@ impl Interpolation {
         }
         run(&p.inpainting, &inpainting, (dx, dy));
         drop(pass);
-        encoder.copy_texture_to_texture(
-            color.as_image_copy(),
-            previous_texture.as_image_copy(),
-            color.size(),
-        );
     }
 
     /// The interpolated frame: `display` size, `Rgba16Float`, sampled; its colour is
@@ -746,7 +747,7 @@ mod tests {
             .iter()
             .map(|s| {
                 let pixels = of::pattern(size, seed, *s);
-                // COPY_SRC as the frame generation's world texture has.
+                // Sampled, as the frame generation's world textures are.
                 let t = device.create_texture(&wgpu::TextureDescriptor {
                     label: None,
                     size: wgpu::Extent3d {
@@ -758,9 +759,7 @@ mod tests {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
                 queue.write_texture(
@@ -778,13 +777,14 @@ mod tests {
             .collect();
         for (i, (color, _)) in frames.iter().enumerate() {
             let mut encoder = device.create_command_encoder(&Default::default());
-            flow.dispatch(&device, &queue, &mut encoder, color, None, i == 0);
+            flow.dispatch(&device, &queue, &mut encoder, color, None, i == 0, None);
             interpolation.dispatch(
                 &device,
                 &queue,
                 &mut encoder,
                 &Inputs {
                     color,
+                    previous: &frames[i.saturating_sub(1)].0,
                     depth: &depth,
                     render_size: size,
                     jitter: [0.0; 2],
@@ -797,6 +797,7 @@ mod tests {
                     flow_vectors: flow.vectors(),
                     scene_change: flow.scene_change(),
                 },
+                None,
             );
             queue.submit([encoder.finish()]);
         }
