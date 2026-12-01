@@ -478,6 +478,13 @@ void *dkp_open(void) {
         // queue_commands and 7-9 ms of kick per frame in int2-deko3d's deko3d::timing).
         queue_maker.commandMemorySize = 1024 * 1024;
         queue_maker.flushThreshold = 256 * 1024;
+        // Compute shaders' local memory (register spills, arrays indexed at run time). deko3d's
+        // default, 2 KiB a warp (512 KiB for the queue), aborted the game (LIBNX ABORT 2359-0003,
+        // "not enough scratch memory to run compute shaders") at frame generation's first
+        // dispatch: one of FSR 3.1's passes needs 0x1a00 bytes a warp, 0xd0000 on the queue.
+        // 16 KiB a warp (4 MiB) runs shaders of up to 16 KiB at full speed and, throttled, up
+        // to 32 KiB; recomp-nx's FSR 3.1 on deko3d gives its queue 64 KiB a warp.
+        queue_maker.perWarpScratchMemorySize = 16 * 1024;
         ctx->queue = dkQueueCreate(&queue_maker);
         if (ctx->queue)
             return ctx;
@@ -937,6 +944,20 @@ void *dkp_compute_pipeline(void *ptr, const uint8_t *dksh, size_t size) {
     Context *ctx = ptr;
     if (!ctx || !check_dksh(dksh, size, compute_type))
         return NULL;
+    // DkshProgramHeader's per_warp_scratch_sz: deko3d aborts the process at the first dispatch
+    // of a program needing more than the queue's scratch holds at all (twice its per-warp size
+    // on the console's two SMs, `perWarpScratchMemorySize` in dkp_open): refused here instead,
+    // as an error the renderer reports. One that runs throttled is logged.
+    const uint32_t scratch = read_le32(dksh + read_le32(dksh + 16) + 20);
+    if (scratch > 16 * 1024) {
+        const bool refused = scratch > 32 * 1024;
+        char message[128];
+        snprintf(message, sizeof(message), "compute program needs 0x%x bytes of scratch a warp: %s", scratch,
+                 refused ? "more than the queue has, refused" : "it runs throttled");
+        debug_message(NULL, "dkp_compute_pipeline", refused ? DkResult_OutOfMemory : DkResult_Success, message);
+        if (refused)
+            return NULL;
+    }
     ComputePipeline *p = calloc(1, sizeof(*p));
     if (!p)
         return NULL;
