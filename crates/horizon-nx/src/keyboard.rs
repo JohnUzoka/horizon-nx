@@ -52,8 +52,7 @@ pub fn software_keyboard(initial: &str) -> Option<String> {
             return None;
         }
         swkbdConfigMakePresetDefault(config);
-        (*config).0[SWKBD_TYPE_OFFSET..SWKBD_TYPE_OFFSET + 4]
-            .copy_from_slice(&SWKBD_TYPE_NORMAL.to_ne_bytes());
+        config.cast::<u8>().add(SWKBD_TYPE_OFFSET).cast::<u32>().write(SWKBD_TYPE_NORMAL);
         swkbdConfigSetInitialText(config, initial.as_ptr());
         let rc = swkbdShow(config, text.as_mut_ptr().cast(), text.len());
         swkbdClose(config);
