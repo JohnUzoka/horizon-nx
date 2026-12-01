@@ -86,6 +86,7 @@ enum { stat_block_create, stat_block_destroy, stat_cmdbuf_create, stat_cmd_free,
        stat_acquire,        // dkSwapchainAcquireImage: the compositor handing back an image
        stat_present,        // dkQueuePresentImage
        stat_wait_idle,
+       stat_frame_wait,     // dkp_acquire waiting for the frame `latency` presents back to finish
        stat_timed,
        stat_entries = stat_timed, // estimated gpfifo entries per submission
        stat_exact_entries,        // the same, read from the lists' control commands
@@ -356,9 +357,21 @@ typedef struct {
     DkShader shader;
 } ComputePipeline;
 
+// How many presents' fences a swapchain keeps: more than the largest latency (dkp_swapchain_latency).
+enum { frame_fences = 4 };
+
 typedef struct {
     Context *ctx;
     DkSwapchain native;
+    // The fences of the last presents (a ring by `presents`), each copied from the kickoff fence
+    // signalled just before the present (deko3d fills a fence when it is signalled, so the copy
+    // stays valid after the kick slot is reused).
+    DkFence presented[frame_fences];
+    uint32_t presents;
+    // How many presents may still be unfinished on the GPU when the next image is acquired (0: no
+    // limit). Without it the render thread runs ahead until the ring is full (~4.6 frames with a
+    // shader pack), and input waits behind all of them; NVK's present waited for the GPU.
+    uint32_t latency;
 } Swapchain;
 
 // deko3d reports API misuse (debug library, libdeko3dd) and GPU errors (both libraries) here.
@@ -2099,6 +2112,8 @@ void *dkp_swapchain(void *ptr, void *native_window, void *const *textures, uint3
     DkSwapchainMaker maker;
     dkSwapchainMakerDefaults(&maker, ctx->device, native_window, images, count);
     swapchain->ctx = ctx;
+    swapchain->presents = 0;
+    swapchain->latency = 0;
     swapchain->native = dkSwapchainCreate(&maker);
     if (!swapchain->native) {
         free(swapchain);
@@ -2127,6 +2142,14 @@ void dkp_swapchain_interval(void *ptr, uint32_t interval) {
         dkSwapchainSetSwapInterval(swapchain->native, interval);
 }
 
+// At most `latency` presents may still be unfinished on the GPU when the next image is acquired
+// (0: no limit, the ring alone decides). Up to frame_fences - 1.
+void dkp_swapchain_latency(void *ptr, uint32_t latency) {
+    Swapchain *swapchain = ptr;
+    if (swapchain)
+        swapchain->latency = latency < frame_fences ? latency : frame_fences - 1;
+}
+
 // Blocks the CPU until the compositor returns an image; the queue then waits on the GPU
 // for the image to be released before running later submissions. Returns the slot, or -1.
 int dkp_acquire(void *ptr) {
@@ -2134,11 +2157,29 @@ int dkp_acquire(void *ptr) {
     if (!swapchain)
         return -1;
     int slot = -1;
+    Context *ctx = swapchain->ctx;
+    // The frame `latency` presents back must be done before this one starts, so the frame drawn
+    // next reads input at most `latency` frames before it reaches the screen. The fence is copied
+    // under the lock (dkp_present writes the ring); the wait is outside it. A GPU that never gets
+    // there (a lost queue) is waited for 2 s, then the frame goes on as without the limit.
+    if (swapchain->latency) {
+        DkFence back;
+        memset(&back, 0, sizeof(back));
+        lock_queue(ctx);
+        const bool waits = swapchain->presents >= swapchain->latency;
+        if (waits)
+            back = swapchain->presented[(swapchain->presents - swapchain->latency) % frame_fences];
+        mutexUnlock(&ctx->queue_lock);
+        if (waits) {
+            const uint64_t waited = armGetSystemTick();
+            dkFenceWait(&back, 2000000000);
+            stat_end(stat_frame_wait, waited);
+        }
+    }
     DkFence fence;
     const uint64_t started = armGetSystemTick();
     dkSwapchainAcquireImage(swapchain->native, &slot, &fence);
     stat_end(stat_acquire, started);
-    Context *ctx = swapchain->ctx;
     lock_queue(ctx);
     bool ok = slot >= 0 && queue_healthy_locked(ctx);
     if (ok)
@@ -2165,8 +2206,11 @@ bool dkp_present(void *ptr, int slot) {
         dkQueuePresentImage(ctx->queue, swapchain->native, slot);
         stat_end(stat_present, started);
         ok = queue_healthy_locked(ctx);
-        if (ok)
+        if (ok) {
             record_kick_locked(ctx, kick, present_entries);
+            swapchain->presented[swapchain->presents % frame_fences] = ctx->kicks[kick].fence;
+            swapchain->presents++;
+        }
     }
     mutexUnlock(&ctx->queue_lock);
     return ok;

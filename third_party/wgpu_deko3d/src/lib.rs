@@ -1126,10 +1126,10 @@ pub fn instance() -> wgpu::Instance {
 
 /// Native operations timed by the bridge, in its stat_* order; the last [`COUNTED`] count an
 /// amount instead of nanoseconds.
-pub const STAT_NAMES: [&str; 17] = [
+pub const STAT_NAMES: [&str; 18] = [
     "block_create", "block_destroy", "cmdbuf_create", "cmd_free", "submit", "fence_poll", "fence_wait",
-    "ring_wait", "queue_commands", "kick", "queue_lock", "acquire", "present", "wait_idle", "entries",
-    "exact_entries", "outstanding",
+    "ring_wait", "queue_commands", "kick", "queue_lock", "acquire", "present", "wait_idle", "frame_wait",
+    "entries", "exact_entries", "outstanding",
 ];
 pub const COUNTED: usize = 3;
 

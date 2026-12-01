@@ -208,6 +208,7 @@ unsafe extern "C" {
     pub fn dkp_swapchain(ctx: *mut c_void, native_window: *mut c_void, textures: *const *mut c_void, count: u32, width: u32, height: u32) -> *mut c_void;
     pub fn dkp_swapchain_free(swapchain: *mut c_void);
     pub fn dkp_swapchain_interval(swapchain: *mut c_void, interval: u32);
+    pub fn dkp_swapchain_latency(swapchain: *mut c_void, latency: u32);
     pub fn dkp_acquire(swapchain: *mut c_void) -> i32;
     pub fn dkp_present(swapchain: *mut c_void, slot: i32) -> bool;
 

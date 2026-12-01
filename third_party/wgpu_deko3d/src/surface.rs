@@ -143,6 +143,15 @@ impl hal::Surface for Surface {
         let handle = Handle::new(unsafe { ffi::dkp_swapchain(device.ptr(), self.window.as_ptr(), raw.as_ptr(), count, size.width, size.height) })
             .ok_or(hal::SurfaceError::Lost)?;
         unsafe { ffi::dkp_swapchain_interval(handle.ptr(), 1) };
+        // At most this many frames still on the GPU when the next one starts (wgpu's
+        // maximum_frame_latency, 2 in Horizon): the render thread used to run ahead until the
+        // ring was full, and input waited behind every queued frame. WGPU_DEKO3D_FRAME_LATENCY=n
+        // overrides it (0: no limit, as before).
+        let latency = std::env::var("WGPU_DEKO3D_FRAME_LATENCY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(config.maximum_frame_latency);
+        unsafe { ffi::dkp_swapchain_latency(handle.ptr(), latency) };
         *swapchain = Some(Swapchain { handle, textures, _ctx: device.clone() });
         Ok(())
     }
