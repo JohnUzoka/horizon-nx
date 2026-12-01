@@ -667,8 +667,13 @@ enum Pacing {
 }
 
 impl Pacing {
+    /// The pacing, and whether the present thread logs what it saw.
     fn from_env() -> (Self, bool) {
-        match std::env::var("HORIZON_FRAMEGEN_PACING").ok().as_deref() {
+        Self::parse(std::env::var("HORIZON_FRAMEGEN_PACING").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> (Self, bool) {
+        match value {
             Some("fifo") => (Pacing::Fifo, true),
             Some("sleep") => (Pacing::Sleep, true),
             Some(other) => {
@@ -820,7 +825,7 @@ impl Presenter {
                     shown_here.store(true, Ordering::Relaxed);
                     (waited, handed)
                 };
-                let mut log = PacingLog::default();
+                let mut seen = PacingLog::default();
                 let ms = |d: Duration| d.as_secs_f32() * 1000.0;
                 while let Ok(pair) = receive.recv() {
                     let mut made_shown = None;
@@ -830,8 +835,8 @@ impl Presenter {
                         let _ = give.send(first);
                         made_shown = Some(Instant::now());
                         if logged {
-                            log.made += 1;
-                            log.acquire_made.push(ms(waited));
+                            seen.made += 1;
+                            seen.acquire_made.push(ms(waited));
                         }
                         // ponytail: sleep pacing; a spin for the last half millisecond
                         // if it shows uneven on some systems.
@@ -849,13 +854,13 @@ impl Presenter {
                         let _ = give.send(spare);
                     }
                     if logged {
-                        log.pairs += 1;
-                        log.behind += u32::from(behind);
-                        log.acquire_real.push(ms(waited));
+                        seen.pairs += 1;
+                        seen.behind += u32::from(behind);
+                        seen.acquire_real.push(ms(waited));
                         if let Some(at) = made_shown {
-                            log.made_to_real.push(ms(at.elapsed()));
+                            seen.made_to_real.push(ms(at.elapsed()));
                         }
-                        log.log_if_due(pacing);
+                        seen.log_if_due(pacing);
                     }
                 }
             })
@@ -897,6 +902,33 @@ mod tests {
             pos: pos.into(),
             ..bytemuck::Zeroable::zeroed()
         }
+    }
+
+    /// `HORIZON_FRAMEGEN_PACING`: unset keeps the sleep without a log; either value logs.
+    #[test]
+    fn pacing_reads_fifo_or_sleep() {
+        assert_eq!(Pacing::parse(None), (Pacing::Sleep, false));
+        assert_eq!(Pacing::parse(Some("sleep")), (Pacing::Sleep, true));
+        assert_eq!(Pacing::parse(Some("fifo")), (Pacing::Fifo, true));
+        assert_eq!(Pacing::parse(Some("vsync")), (Pacing::Sleep, false));
+    }
+
+    /// The pacing log starts over once it has logged, and not before 5 s.
+    #[test]
+    fn the_pacing_log_starts_over_after_logging() {
+        let mut seen = PacingLog {
+            pairs: 3,
+            made: 3,
+            behind: 1,
+            acquire_made: vec![1.0, 3.0, 2.0],
+            ..PacingLog::default()
+        };
+        seen.log_if_due(Pacing::Fifo);
+        assert_eq!(seen.pairs, 3);
+        seen.since = Some(Instant::now() - Duration::from_secs(6));
+        seen.log_if_due(Pacing::Fifo);
+        assert_eq!((seen.pairs, seen.made, seen.behind), (0, 0, 0));
+        assert!(seen.acquire_made.is_empty() && seen.since.is_some());
     }
 
     /// macOS must not hop to the main queue from the present thread. That hop is
