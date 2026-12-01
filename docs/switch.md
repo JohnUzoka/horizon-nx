@@ -135,7 +135,10 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
   depth test the pack's terrain makes. Packs whose terrain programs bind images or storage
   buffers (which take writes from hidden fragments) draw all of it, as do flat draws (desktop);
   the log says which at the first pack frame (`shader pack terrain: culled by occlusion` or
-  `not culled by occlusion (why)`). `HORIZON_SHADER_PACK_WITHOUT=occlusion` turns it off.
+  `not culled by occlusion (why)`). **Off unless `HORIZON_SHADER_PACK_WITH=occlusion`:** on the
+  console (rc032, RAY_TRACING_POTATO) it culled every opaque section ("sections 0k", the ground
+  drawn as sky), so it stays opt-in until that is fixed. `HORIZON_SHADER_PACK_WITH=blit-load`
+  likewise opts in to the pack blit loading instead of clearing on deko3d (untested on its own).
 - **Fifo only.** Both renderers present with Fifo. Mailbox (swap interval 0) was tried on deko3d:
   25.7 FPS over 2 runs against Fifo's 26.0, with a one-second hitch in one run.
 

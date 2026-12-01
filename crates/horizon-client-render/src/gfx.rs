@@ -1680,7 +1680,8 @@ pub struct Renderer {
     cull: Option<cull::Cull>,
     cull_on: bool,
     /// Occlusion culling also while a shader pack draws the terrain, tested against the pack's
-    /// depth (`cull::PackTest`); `HORIZON_SHADER_PACK_WITHOUT=occlusion` turns it off.
+    /// depth (`cull::PackTest`); off unless `HORIZON_SHADER_PACK_WITH=occlusion` (it culled every
+    /// opaque section on the console, rc032).
     pack_occlusion: bool,
     /// Whether pack frames cull their terrain by occlusion, or why not, as last logged.
     pack_occlusion_logged: Option<&'static str>,
@@ -4763,7 +4764,7 @@ impl Renderer {
             world_held: false,
             packed_on: packed_wanted(),
             cull_on: cull.is_some(),
-            pack_occlusion: !pack_post::without("occlusion"),
+            pack_occlusion: pack_post::with("occlusion"),
             pack_occlusion_logged: None,
             sides_on: true,
             gpu_culling: None,
@@ -5421,7 +5422,7 @@ impl Renderer {
     /// own pass), for terrain programs that leave nothing behind but their buffers and depth.
     fn pack_occlusion_off(&self) -> Option<&'static str> {
         if !self.pack_occlusion {
-            return Some("HORIZON_SHADER_PACK_WITHOUT=occlusion");
+            return Some("off by default; HORIZON_SHADER_PACK_WITH=occlusion turns it on");
         }
         if !self.cull.as_ref().is_some_and(|c| c.early()) {
             return Some("no forced early depth test for it here");

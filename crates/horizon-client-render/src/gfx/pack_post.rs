@@ -412,6 +412,14 @@ pub(super) fn without(what: &str) -> bool {
     std::env::var("HORIZON_SHADER_PACK_WITHOUT").is_ok_and(|w| w.split(',').any(|w| w.trim() == what))
 }
 
+/// Whether `HORIZON_SHADER_PACK_WITH` (names, comma separated) names `what`: a saving still off
+/// by default because the console showed it wrong (`occlusion`: every opaque section culled on
+/// rc032) or never checked it alone (`blit-load`). `WITHOUT` still wins.
+pub(super) fn with(what: &str) -> bool {
+    std::env::var("HORIZON_SHADER_PACK_WITH").is_ok_and(|w| w.split(',').any(|w| w.trim() == what))
+        && !without(what)
+}
+
 impl Gpu {
     fn of(adapter: &wgpu::Adapter, features: wgpu::Features) -> Self {
         use wgpu::DownlevelFlags as D;
@@ -444,7 +452,7 @@ impl Gpu {
         ] {
             *has &= !without(name);
         }
-        gpu.clear_overwritten |= without("blit-load");
+        gpu.clear_overwritten |= !with("blit-load");
         gpu
     }
 
