@@ -129,8 +129,11 @@ impl Game<'_> {
     /// Bedrock's tick when a stack splits: a right-click with an empty hand on a stack of more
     /// than one, which the menu halves. Returns the clicked slot and the counts that confirm
     /// the click actually did it (the stack before, and the half the hand should hold after).
+    /// The slot is read as shown: a crafting result (200, the crafter's 309) is computed, not
+    /// stored, and a right-click there takes the whole result (`ResultContainer.removeItem`
+    /// ignores the count), so `split_done` never confirms one.
     pub(super) fn split_click(
-        &mut self,
+        &self,
         ops: &[(Option<usize>, i32, horizon_client::menu::Input)],
     ) -> Option<(usize, u32, u32)> {
         let [(Some(slot), 1, horizon_client::menu::Input::Pickup)] = ops else {
@@ -139,18 +142,17 @@ impl Game<'_> {
         if self.carried.is_some() {
             return None;
         }
-        let stack = self.slot_mut(*slot).clone()?;
+        let stack = self.slot_view(*slot)?;
         (stack.count > 1).then(|| (*slot, stack.count, stack.count.div_ceil(2)))
     }
     /// Whether the menu did the split `split_click` described: the hand took the upper half and
     /// the clicked slot kept the lower one.
-    pub(super) fn split_done(&mut self, split: (usize, u32, u32)) -> bool {
+    pub(super) fn split_done(&self, split: (usize, u32, u32)) -> bool {
         let (slot, before, half) = split;
         let carried = self.carried.as_ref().is_some_and(|c| c.count == half);
         carried
             && self
-                .slot_mut(slot)
-                .clone()
+                .slot_view(slot)
                 .is_some_and(|s| s.count.saturating_add(half) == before)
     }
     /// Several clicks on one menu instance (a quick craft drag is three).
@@ -1051,5 +1053,48 @@ mod stack_component_click_tests {
             .data_mut()
             .set_other("!minecraft:max_stack_size", Some(Tag::compound(Vec::<(&str, Tag)>::new())));
         assert_eq!(merge_max(&items, &stone), 1);
+    }
+}
+
+#[cfg(test)]
+mod result_slot_click_tests {
+    use super::*;
+    use horizon_client::menu::Input;
+
+    /// rc038's crash: Y on a controller (a right-click) with an empty hand over the crafting
+    /// result. `inventory_press` gives it to `click_open_inventory` as a PICKUP with button 1,
+    /// and the split tick read the computed result slot as a stored one, out of `inventory`.
+    /// `ResultContainer.removeItem` takes the whole result whatever the count, so this is no
+    /// split: the menu leaves the click to the crafting path (`click_inventory`) untouched.
+    #[test]
+    #[ignore = "daily"]
+    fn a_right_click_on_the_crafting_result_with_an_empty_hand_is_no_split() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::new(8.5, 70.0, 8.5),
+                )
+                .unwrap(),
+            );
+            game.screen = Screen::Inventory;
+            game.craft_size = 2;
+            game.creative = false;
+            game.carried = None;
+            game.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
+            assert!(game.remote.is_none(), "single player");
+            assert_eq!(
+                game.slot_view(200).map(|s| (s.item.to_string(), s.count)),
+                Some(("minecraft:oak_planks".to_owned(), 4))
+            );
+
+            assert!(!game.click_open_inventory(Some(200), 1, Input::Pickup));
+            assert_eq!(game.carried, None);
+            assert_eq!(
+                game.craft_grid[0].as_ref().map(|s| s.count),
+                Some(1),
+                "the menu engine left the result to the crafting path"
+            );
+        });
     }
 }
