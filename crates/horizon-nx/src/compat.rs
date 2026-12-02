@@ -120,7 +120,7 @@ pub fn threads_created() -> u32 {
 #[cfg(target_os = "horizon")]
 pub mod horizon_stubs {
     use core::arch::asm;
-    use core::ffi::{c_char, c_int, c_long, c_void};
+    use core::ffi::{CStr, c_char, c_int, c_long, c_void};
     use core::fmt::{self, Write};
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -288,72 +288,32 @@ pub mod horizon_stubs {
         fn _rename_r(reent: *mut c_void, old: *const c_char, new: *const c_char) -> c_int;
     }
 
-    /// newlib's `EEXIST`.
-    const EEXIST: c_int = 17;
-    /// Added to the destination's name while it is moved aside.
-    const REPLACED_SUFFIX: &[u8] = b".bh-replaced";
-
-    /// Horizon's file systems won't rename onto an existing file (libnx turns `PathAlreadyExists`
-    /// into `EEXIST`), where POSIX, and std's `fs::rename` docs on Unix, replace it. Saving
-    /// through a temporary file and a rename, as `tempfile`'s `persist` and much save code do,
-    /// failed for every save after the first. The target spec links with `--wrap=rename`, which
-    /// sends calls here instead of newlib's `rename` (`stdio/rename.c`, which only calls
-    /// `_rename_r`). Defining `rename` itself doesn't work: a game's build script puts `-lc`
-    /// ahead of every rlib, so newlib's copy is pulled in first and the link fails with a
-    /// duplicate symbol.
+    /// Horizon's file systems won't rename onto an existing file, where POSIX, and std's
+    /// `fs::rename` docs on Unix, replace it. Saving through a temporary file and a rename, as
+    /// `tempfile`'s `persist` and much save code do, failed for every save after the first. The
+    /// target spec links with `--wrap=rename`, which sends calls here instead of newlib's
+    /// `rename` (`stdio/rename.c`, which only calls `_rename_r`). Defining `rename` itself
+    /// doesn't work: a game's build script puts `-lc` ahead of every rlib, so newlib's copy is
+    /// pulled in first and the link fails with a duplicate symbol.
     ///
-    /// When both paths are files, it moves the old destination aside to `<new>.bh-replaced`,
-    /// renames, then deletes that, or moves it back if the rename failed. Unlike POSIX it isn't
-    /// atomic: if the app dies in between, `<new>` is missing and its old contents are in
-    /// `<new>.bh-replaced`.
+    /// `crate::replace` replaces the destination, through `<new>.bh-replaced`: not atomically.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn __wrap_rename(old: *const c_char, new: *const c_char) -> c_int {
         let reent = unsafe { __getreent() };
-        let rc = unsafe { _rename_r(reent, old, new) };
-        if rc == 0 || unsafe { *__errno() } != EEXIST {
-            return rc;
-        }
-        match unsafe { replace_file(reent, old, new) } {
+        let (old, new) = unsafe { (CStr::from_ptr(old), CStr::from_ptr(new)) };
+        let rename = |from: &CStr, to: &CStr| match unsafe {
+            _rename_r(reent, from.as_ptr(), to.as_ptr())
+        } {
+            0 => Ok(()),
+            _ => Err(unsafe { *__errno() }),
+        };
+        match crate::replace::rename_replacing(old, new, rename) {
             Ok(()) => 0,
             Err(errno) => {
                 unsafe { *__errno() = errno };
                 -1
             }
         }
-    }
-
-    /// `rename` onto an existing file. Errors are errno values.
-    unsafe fn replace_file(
-        reent: *mut c_void,
-        old: *const c_char,
-        new: *const c_char,
-    ) -> Result<(), c_int> {
-        use std::ffi::{CStr, CString, OsStr};
-        use std::os::unix::ffi::OsStrExt;
-
-        let path = |c: &CStr| OsStr::from_bytes(c.to_bytes()).to_owned();
-        let is_file = |c: &CStr| std::fs::symlink_metadata(path(c)).is_ok_and(|m| m.is_file());
-        let (old_c, new_c) = unsafe { (CStr::from_ptr(old), CStr::from_ptr(new)) };
-        if !is_file(old_c) || !is_file(new_c) {
-            return Err(EEXIST);
-        }
-        let mut aside = new_c.to_bytes().to_vec();
-        aside.extend_from_slice(REPLACED_SUFFIX);
-        let aside = CString::new(aside).map_err(|_| EEXIST)?;
-        if std::fs::symlink_metadata(path(&aside)).is_ok() {
-            return Err(EEXIST);
-        }
-        if unsafe { _rename_r(reent, new, aside.as_ptr()) } != 0 {
-            return Err(EEXIST);
-        }
-        if unsafe { _rename_r(reent, old, new) } == 0 {
-            let _ = std::fs::remove_file(path(&aside));
-            return Ok(());
-        }
-        // Also the way out when `old` and `new` name the same file: it is now `aside`.
-        let errno = unsafe { *__errno() };
-        unsafe { _rename_r(reent, aside.as_ptr(), new) };
-        Err(errno)
     }
 
     unsafe extern "C" {

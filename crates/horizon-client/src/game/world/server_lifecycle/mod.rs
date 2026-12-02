@@ -155,6 +155,14 @@ impl Game<'_> {
         )
     }
 
+    /// This game adopted the world it would save and still holds its storage. A failed open
+    /// must never overwrite a world that was not adopted, and a window playing on a server (its
+    /// integrated one included) has no world of its own: its `world_root` is empty, the
+    /// working directory, so a save there filled the game's folder with world files.
+    pub(in crate::game) fn owns_open_world(&self) -> bool {
+        self.world_adopted && self.session_lock.is_some()
+    }
+
     /// Complete teardown even if freeing beds or the final save fails. A failed
     /// open must never overwrite a world the server did not successfully adopt.
     /// The session lock is not that marker: it is installed before the prepared
@@ -179,7 +187,7 @@ impl Game<'_> {
             }
         };
         let saved = match catch_unwind(AssertUnwindSafe(|| {
-            if self.world_adopted && self.session_lock.is_some() {
+            if self.owns_open_world() {
                 self.save_game()
             } else {
                 Ok(())

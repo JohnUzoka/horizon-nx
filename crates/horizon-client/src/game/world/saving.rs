@@ -91,6 +91,15 @@ impl Game<'_> {
                 started: Instant::now(),
                 stage: Stage::Quit,
             });
+        } else if !self.owns_open_world() {
+            // Nothing of this window's own to save: it played on a server that is gone.
+            self.pending_save = Some(ClosingSave {
+                quit,
+                close: true,
+                reply: None,
+                started: Instant::now(),
+                stage: Stage::Quit,
+            });
         } else {
             self.close_container();
             self.award_custom_stat("leave_game", 1);

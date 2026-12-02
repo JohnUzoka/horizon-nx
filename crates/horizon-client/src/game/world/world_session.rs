@@ -293,6 +293,11 @@ impl Game<'_> {
             self.saved_for_exit = true;
             return Ok(());
         }
+        // Nothing of this window's own to save: it played on a server that is gone.
+        if !self.owns_open_world() {
+            self.saved_for_exit = true;
+            return Ok(());
+        }
         self.close_container();
         if self.remote.is_none() {
             self.award_custom_stat("leave_game", 1);
