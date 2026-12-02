@@ -791,13 +791,17 @@ impl Game<'_> {
         self.right = false;
         // The shared world is closing: its invite code ends with it.
         self.friends_lan_closed();
-        // Single player's server thread saves the world before the title shows.
-        let single_player = match self.integrated.take() {
-            Some(server) => {
-                server.stop()?;
-                true
-            }
-            None => false,
+        // Single player's server thread saves the world before the title shows. A server that
+        // stopped with an error (a failed save) has logged it; the world is left all the same,
+        // as `Minecraft.disconnect` reaches the title whatever `stopServer` threw, and the
+        // disconnect screen says why. Left half-way, the window stayed in a world no server
+        // held, and its Save and Quit saved the window's copy into the game's folder.
+        let (single_player, reason) = match self.integrated.take() {
+            Some(server) => match server.stop() {
+                Ok(()) => (true, reason),
+                Err(error) => (true, Some(Text::literal(error.to_string()))),
+            },
+            None => (false, reason),
         };
         // A splitscreen player leaving says nothing of where P1 plays.
         if !self.options.split_guest {
