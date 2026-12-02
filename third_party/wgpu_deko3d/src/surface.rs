@@ -143,16 +143,17 @@ impl hal::Surface for Surface {
         let handle = Handle::new(unsafe { ffi::dkp_swapchain(device.ptr(), self.window.as_ptr(), raw.as_ptr(), count, size.width, size.height) })
             .ok_or(hal::SurfaceError::Lost)?;
         unsafe { ffi::dkp_swapchain_interval(handle.ptr(), 1) };
-        // At most this many frames still on the GPU when the next one starts: 1, as NVK's present
-        // (0.2.x) waited for the GPU, so the frame drawn next reads input at most one frame before
-        // the screen gets it. The render thread used to run ahead until the ring was full, and
-        // input waited behind every queued frame. WGPU_DEKO3D_FRAME_LATENCY=n overrides it
-        // (0: no limit, as before 0.3.3; wgpu's maximum_frame_latency, 2 in Horizon, is only the
-        // swapchain's image count here).
+        // At most this many frames still on the GPU when the next one starts: 2, so the CPU
+        // prepares the next frame while the GPU draws this one. The render thread used to run
+        // ahead until the ring was full, and input waited behind every queued frame. 1 (0.3.3)
+        // made the CPU wait for the GPU at every frame: a GPU frame past ~13 ms then missed the
+        // refresh (water view, Switch Lite: 30 fps against 2's 40, the same feel). Not wgpu's
+        // maximum_frame_latency, which is only the swapchain's image count here.
+        // WGPU_DEKO3D_FRAME_LATENCY=n overrides it (0: no limit, as before 0.3.3).
         let latency = std::env::var("WGPU_DEKO3D_FRAME_LATENCY")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1);
+            .unwrap_or(2);
         unsafe { ffi::dkp_swapchain_latency(handle.ptr(), latency) };
         *swapchain = Some(Swapchain { handle, textures, _ctx: device.clone() });
         Ok(())

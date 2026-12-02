@@ -132,12 +132,14 @@ Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_P
   likewise opts in to the pack blit loading instead of clearing on deko3d (untested on its own).
 - **Fifo only.** Both renderers present with Fifo. Mailbox (swap interval 0) was tried on deko3d:
   25.7 FPS over 2 runs against Fifo's 26.0, with a one-second hitch in one run.
-- **At most one frame ahead of the GPU.** Before acquiring the next image, `dkp_acquire` waits for
-  the previous present's work to finish on the GPU, as NVK's present did in 0.2.x. Until 0.3.2 the
-  render thread ran ahead until the ring was full (~4.6 frames with a shader pack), so input waited
-  behind every queued frame: at 30 fps that felt far laggier than NVK. `WGPU_DEKO3D_FRAME_LATENCY=n`
-  in `env.txt` sets it (2: one more frame in flight; 0: no limit, as before); the bridge's timings
-  show the wait as `frame_wait`.
+- **At most two frames on the GPU.** Before acquiring the next image, `dkp_acquire` waits for the
+  present two back to finish on the GPU, so the CPU prepares one frame while the GPU draws the
+  other. Until 0.3.2 the render thread ran ahead until the ring was full (~4.6 frames with a shader
+  pack), so input waited behind every queued frame: at 30 fps that felt far laggier than NVK. 0.3.3
+  waited for the previous present (1): the CPU and GPU took turns, so a GPU frame past ~13 ms
+  missed the refresh (looking over water on a Switch Lite: 30 fps with 1, 40 with 2, controls
+  feeling the same). `WGPU_DEKO3D_FRAME_LATENCY=n` in `env.txt` sets it (1: as 0.3.3; 0: no limit,
+  as 0.3.2); the bridge's timings show the wait as `frame_wait`.
 
 ## Performance against NVK
 
