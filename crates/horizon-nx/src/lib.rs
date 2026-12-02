@@ -51,6 +51,8 @@ mod main_stack;
 mod motion;
 #[cfg(any(test, target_os = "horizon"))]
 mod sd_names;
+#[cfg(any(all(test, unix), target_os = "horizon"))]
+mod replace;
 
 pub use compat::{
     ThreadCorePolicy, set_thread_core_policy, set_thread_logging, thread_core_policy,
