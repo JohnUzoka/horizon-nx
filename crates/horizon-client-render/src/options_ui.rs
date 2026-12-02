@@ -1386,11 +1386,14 @@ pub fn apply_preset(s: &mut Settings) {
             s.improved_transparency = fabulous;
             s.weather_radius = 10;
             // Fabulous takes anisotropic filtering (RGSS on a device with known issues, which
-            // wgpu does not report).
+            // wgpu does not report). Fancy takes RGSS, except on the Switch: there it still
+            // shimmers and costs the world passes more than None, so no preset picks it and it
+            // stays the player's own choice.
+            let fancy = if cfg!(target_os = "horizon") { 0 } else { 1 };
             set_filtering(
                 s,
                 if fabulous { 2 } else { 1 },
-                if fabulous { 2 } else { 1 },
+                if fabulous { 2 } else { fancy },
             );
         }
         _ => {}
