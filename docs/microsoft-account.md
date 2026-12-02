@@ -39,7 +39,13 @@ no Microsoft sign-in"); release builds have it.
      where `msa.rs` reads it the same way; the workshop's release script fills it from the
      repository variable and refuses to make a release without it.
    - Any build, at run time: the environment variable `HORIZON_MSA_CLIENT_ID` overrides the built-in
-     value (empty or unset = not configured).
+     value (empty or unset = not configured). On the Switch that is `env.txt`, where players had to
+     put their own app's ID before 0.3.2: when Microsoft refuses an ID from there
+     (`invalid_client` / `unauthorized_client`), the Switch's sign-in says so and asks the player to
+     remove the line (`msa.rs`, `oauth_message`).
+   - Every refused sign-in step is logged to the Switch's `log.txt`: the step, the HTTP status, and
+     Microsoft's `error` with the AADSTS description (trace and correlation ids dropped), or the
+     Xbox Live / Minecraft services' error fields (`oauth_error`, `log_refusal`). No token is logged.
 
 Never use another application's client ID (the official launcher's or another launcher's). The same
 holds the other way: forks and derived launchers may not use Horizon's (docs/forking.md#microsoft-sign-in-in-a-fork).

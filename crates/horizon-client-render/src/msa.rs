@@ -27,6 +27,11 @@ fn client_id() -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// Whether `client_id` is env.txt's (the run-time variable) rather than the build's own.
+fn client_id_from_env() -> bool {
+    std::env::var("HORIZON_MSA_CLIENT_ID").is_ok_and(|id| !id.trim().is_empty())
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -114,16 +119,42 @@ fn device_code(client_id: &str) -> Result<DeviceCode, String> {
             expires_at: now() + v.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
             device_code,
         }),
-        _ => Err(oauth_error(&v)),
+        _ => Err(oauth_error(&v, status, "the sign-in code request")),
     }
 }
 
-fn oauth_error(v: &Value) -> String {
+/// The player's message for a refused OAuth request at `step`; Microsoft's own error, its
+/// AADSTS code and description go to log.txt, which the message alone can't tell apart.
+fn oauth_error(v: &Value, status: u16, step: &str) -> String {
+    log::warn!("Horizon: Microsoft refused {step}: HTTP {status}, {}", oauth_detail(v));
+    oauth_message(v, client_id_from_env())
+}
+
+/// `error` and the first sentence of `error_description` (AADSTS code included), without the
+/// trace and correlation ids and timestamp Microsoft appends.
+fn oauth_detail(v: &Value) -> String {
+    let error = v.get("error").and_then(Value::as_str).unwrap_or("no error field");
+    let description = v
+        .get("error_description")
+        .and_then(Value::as_str)
+        .map(|d| d.split(" Trace ID:").next().unwrap_or(d).trim())
+        .unwrap_or("");
+    if description.is_empty() { error.into() } else { format!("{error}: {description}") }
+}
+
+fn oauth_message(v: &Value, client_id_from_env: bool) -> String {
     match v.get("error").and_then(Value::as_str) {
         Some("authorization_declined") => "Sign-in was declined in the browser.".into(),
         Some("expired_token") => "The sign-in code expired. Try again.".into(),
         Some("bad_verification_code") => "The sign-in code was not recognised. Try again.".into(),
         Some("invalid_grant") => "Your Microsoft sign-in expired. Sign in again.".into(),
+        // A HORIZON_MSA_CLIENT_ID left in env.txt from before 0.3.2, when players registered
+        // their own app, overrides the build's approved one.
+        Some("invalid_client" | "unauthorized_client") if client_id_from_env => {
+            "Microsoft refused the HORIZON_MSA_CLIENT_ID in env.txt. Remove that line to use \
+             Horizon's built-in sign-in, then restart."
+                .into()
+        }
         Some("invalid_client" | "unauthorized_client") => {
             "Microsoft refused this build's app registration (client ID).".into()
         }
@@ -132,14 +163,14 @@ fn oauth_error(v: &Value) -> String {
     }
 }
 
-fn ms_tokens(status: u16, v: &Value) -> Result<MsTokens, String> {
+fn ms_tokens(status: u16, v: &Value, step: &str) -> Result<MsTokens, String> {
     match (
         status,
         str_field(v, "access_token"),
         str_field(v, "refresh_token"),
     ) {
         (200, Some(access), Some(refresh)) => Ok(MsTokens { access, refresh }),
-        _ => Err(oauth_error(v)),
+        _ => Err(oauth_error(v, status, step)),
     }
 }
 
@@ -174,7 +205,7 @@ fn wait_for_sign_in(
         match v.get("error").and_then(Value::as_str) {
             Some("authorization_pending") => {}
             Some("slow_down") => interval += 5,
-            _ => return ms_tokens(status, &v),
+            _ => return ms_tokens(status, &v, "the sign-in (token after the code)"),
         }
     }
 }
@@ -192,7 +223,7 @@ fn refresh_ms(client_id: &str, refresh: &str) -> Result<MsTokens, String> {
         ])),
         "Microsoft",
     )?;
-    ms_tokens(status, &v)
+    ms_tokens(status, &v, "the saved sign-in's refresh")
 }
 
 // ----- Xbox Live, XSTS, Minecraft ----------------------------------------------------------------
@@ -205,6 +236,16 @@ fn xsts_error(code: u64) -> String {
         2148916238 => "This is a child account: an adult has to add it to a Microsoft family first.".into(),
         other => format!("Xbox Live refused the sign-in (error {other})."),
     }
+}
+
+/// A refused Xbox Live or Minecraft services step to log.txt: the status and the body's error
+/// fields (never a token: refusals carry none, and only these fields are read).
+fn log_refusal(step: &str, status: u16, v: &Value) {
+    let fields: Vec<String> = ["error", "errorType", "errorMessage", "XErr", "Message"]
+        .iter()
+        .filter_map(|key| v.get(*key).map(|value| format!("{key} {value}")))
+        .collect();
+    log::warn!("Horizon: {step} refused: HTTP {status}; {}", fields.join(", "));
 }
 
 struct Minecraft {
@@ -227,9 +268,10 @@ fn minecraft_login(ms_access: &str) -> Result<Minecraft, String> {
         }))),
         "Xbox Live",
     )?;
-    let xbl_token = str_field(&xbl, "Token")
-        .filter(|_| status == 200)
-        .ok_or("Xbox Live refused the sign-in.")?;
+    let Some(xbl_token) = str_field(&xbl, "Token").filter(|_| status == 200) else {
+        log_refusal("Xbox Live user authentication", status, &xbl);
+        return Err("Xbox Live refused the sign-in.".into());
+    };
     let (status, xsts) = send(
         request("POST", XSTS),
         Some(Body::Json(json!({
@@ -240,6 +282,7 @@ fn minecraft_login(ms_access: &str) -> Result<Minecraft, String> {
         "Xbox Live",
     )?;
     if let Some(code) = xsts.get("XErr").and_then(Value::as_u64) {
+        log_refusal("Xbox Live XSTS authorization", status, &xsts);
         return Err(xsts_error(code));
     }
     let claims = xsts.pointer("/DisplayClaims/xui/0");
@@ -247,6 +290,7 @@ fn minecraft_login(ms_access: &str) -> Result<Minecraft, String> {
         str_field(&xsts, "Token").filter(|_| status == 200),
         claims.and_then(|c| str_field(c, "uhs")),
     ) else {
+        log_refusal("Xbox Live XSTS authorization", status, &xsts);
         return Err("Xbox Live refused the sign-in.".into());
     };
     let xuid = claims.and_then(|c| str_field(c, "xid"));
@@ -254,19 +298,23 @@ fn minecraft_login(ms_access: &str) -> Result<Minecraft, String> {
     let lifetime = |v: &Value| v.get("expires_in").and_then(Value::as_u64).unwrap_or(86400);
     // `launcher/login` first, as the launcher does (a new account's `login_with_xbox` token names
     // no profile); `login_with_xbox` stays the fallback.
-    if let Ok((200, v)) = send(
+    match send(
         request("POST", &format!("{MINECRAFT}/launcher/login")),
         Some(Body::Json(
             json!({ "xtoken": xtoken, "platform": "PC_LAUNCHER" }),
         )),
         "the Minecraft services",
-    ) && let Some(token) = str_field(&v, "access_token")
-    {
-        return Ok(Minecraft {
-            token,
-            expires_at: now() + lifetime(&v),
-            xuid,
-        });
+    ) {
+        Ok((200, v)) if v.get("access_token").is_some_and(Value::is_string) => {
+            return Ok(Minecraft {
+                token: str_field(&v, "access_token").unwrap_or_default(),
+                expires_at: now() + lifetime(&v),
+                xuid,
+            });
+        }
+        // login_with_xbox below decides whether the sign-in fails: info only.
+        Ok((status, _)) => log::info!("Horizon: Minecraft launcher/login: HTTP {status}, trying login_with_xbox"),
+        Err(e) => log::info!("Horizon: Minecraft launcher/login: {e} (trying login_with_xbox)"),
     }
     let (status, mc) = send(
         request(
@@ -276,6 +324,9 @@ fn minecraft_login(ms_access: &str) -> Result<Minecraft, String> {
         Some(Body::Json(json!({ "identityToken": xtoken }))),
         "the Minecraft services",
     )?;
+    if status != 200 || mc.get("access_token").is_none() {
+        log_refusal("Minecraft login_with_xbox", status, &mc);
+    }
     match (status, str_field(&mc, "access_token")) {
         (200, Some(token)) => Ok(Minecraft {
             token,
@@ -307,6 +358,7 @@ fn owns_game(token: &str) -> Result<bool, String> {
         "the Minecraft services",
     )?;
     if status != 200 {
+        log_refusal("Minecraft entitlements", status, &v);
         return Err("Could not check which games this account owns.".into());
     }
     Ok(v.get("items")
@@ -336,6 +388,37 @@ fn profile(token: &str) -> Result<Option<(String, String)>, String> {
     }
     match (str_field(&v, "name"), str_field(&v, "id")) {
         (Some(name), Some(id)) => Ok(Some((name, id.replace('-', "").to_lowercase()))),
-        _ => Err("Could not read the Minecraft profile.".into()),
+        _ => {
+            log_refusal("Minecraft profile", status, &v);
+            Err("Could not read the Minecraft profile.".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Microsoft's reply to a client ID it doesn't know (/consumers devicecode, 2026-12-02).
+    fn refused() -> Value {
+        json!({
+            "error": "unauthorized_client",
+            "error_description": "AADSTS700038: 00000000-0000-0000-0000-000000000000 is not a valid application identifier. Trace ID: 75073f27-221f-4c8e-85bf-672b1bbcff02 Correlation ID: c76368d0 Timestamp: 2026-12-02 15:29:27Z",
+            "error_codes": [700038],
+        })
+    }
+
+    #[test]
+    fn a_refused_client_id_from_env_txt_is_named_as_the_cause() {
+        assert!(oauth_message(&refused(), true).contains("HORIZON_MSA_CLIENT_ID in env.txt"));
+        assert!(!oauth_message(&refused(), false).contains("env.txt"));
+    }
+
+    #[test]
+    fn the_logged_detail_keeps_the_aadsts_code_and_drops_the_trace() {
+        assert_eq!(
+            oauth_detail(&refused()),
+            "unauthorized_client: AADSTS700038: 00000000-0000-0000-0000-000000000000 is not a valid application identifier."
+        );
     }
 }
