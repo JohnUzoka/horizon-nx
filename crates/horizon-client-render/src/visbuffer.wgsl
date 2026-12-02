@@ -20,50 +20,17 @@ fn vis_id(page: u32, s: SectionCorner) -> u32 {
     return at | (s.slot >> 2u);
 }
 
-// `sprite_at` (terrain.wgsl's `sample_rgss` over `sample_nearest`), sampling only what its
-// blends keep: where RGSS has not faded in (the texels span two pixels or more) the nearest
-// texel alone, where it has fully, RGSS alone, and its upper mip level only where it blends one
-// in. A blend of 0 or 1 gives exactly the one side, so the result is `sprite_at`'s; near
-// faces take one tap instead of nine.
+// `sprite_at`'s two sampling paths (terrain.wgsl's `sample_rgss` over `sample_nearest`), at the
+// gradients the resolve works out.
 fn vis_sprite(tiled: vec2<f32>, layer: u32, du: vec2<f32>, dv: vec2<f32>) -> vec4<f32> {
     let uv = tile_uv(tiled);
     let tiled_face = any(tiled - uv >= vec2(0.5));
     let pixel = vec2(1.0 / globals.filtering.y);
     let texel_screen = sqrt(du * du + dv * dv);
-    if texture_filtering() != 1u {
-        return sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled_face);
+    if texture_filtering() == 1u {
+        return sample_rgss(uv, layer, pixel, du, dv, texel_screen, tiled_face);
     }
-    let max_texel = max(texel_screen.x, texel_screen.y);
-    let min_pixel = min(pixel.x, pixel.y);
-    let blend = smoothstep(min_pixel, min_pixel * 2.0, max_texel);
-    var nearest = vec4(0.0);
-    if blend < 1.0 {
-        nearest = sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled_face);
-    }
-    if blend <= 0.0 {
-        return nearest;
-    }
-    let du_len = length(du);
-    let dv_len = length(dv);
-    let effective = sqrt(min(du_len, dv_len) * max(du_len, dv_len));
-    let exact = max(0.0, log2(effective / min_pixel));
-    let low = floor(exact);
-    let mip_blend = fract(exact);
-    var offsets = array<vec2<f32>, 4>(
-        vec2(0.125, 0.375), vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(-0.375, 0.125));
-    var sum_low = vec4(0.0);
-    for (var i = 0; i < 4; i++) {
-        sum_low += sprite_level(uv + offsets[i] * pixel, layer, low);
-    }
-    var rgss = sum_low * 0.25;
-    if mip_blend > 0.0 {
-        var sum_high = vec4(0.0);
-        for (var i = 0; i < 4; i++) {
-            sum_high += sprite_level(uv + offsets[i] * pixel, layer, low + 1.0);
-        }
-        rgss = mix(rgss, sum_high * 0.25, mip_blend);
-    }
-    return mix(nearest, rgss, blend);
+    return sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled_face);
 }
 
 struct VisIdOut {

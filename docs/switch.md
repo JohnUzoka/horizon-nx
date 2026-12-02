@@ -195,6 +195,13 @@ against 50.1 ms before (one run), anisotropic (2) at 26.5 ms (one run). RGSS's f
 the slowest option on the Switch, with or without this change: its 1% low was 1.7–5.3 FPS on both
 builds.
 
+RGSS then took four taps in a loop that UAM kept a loop (`BGNLOOP` in its TGSI), one texture
+fetch per pass: 32 registers in `fs_opaque`, against 17 for anisotropic. At a lake and forest
+view (Switch Lite, 1280x720, mipmaps 2, render distance 12) its "World" and "World after culling"
+passes took 58.7 + 41.0 ms against None's 16.6 + 6.6. RGSS now takes two taps, written out, at
+vanilla's level, half a pixel apart along the longer gradient (terrain.wgsl's `rgss_footprint`),
+where vanilla's four span under a texel: 24 registers and no loop in UAM's build of `fs_opaque`.
+
 Forest benchmark, GPU p50 (two runs each; builds of the `deko3d` branch from the same day; the last
 row's also has the GLSL loop fix of `third_party/naga`, about 0.5 ms):
 
