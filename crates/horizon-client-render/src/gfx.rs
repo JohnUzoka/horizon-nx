@@ -313,6 +313,8 @@ mod look_pack_tests;
 mod msaa;
 mod section_fade;
 #[cfg(test)]
+mod rgss_tests;
+#[cfg(test)]
 mod sprite_arrays_tests;
 mod terrain_model;
 #[cfg(any(test, feature = "test-support"))]
@@ -8396,7 +8398,7 @@ impl Renderer {
                 self.texture_filtering as f32,
                 self.sprite_textures[0].width() as f32,
                 // The views' last level (`rebuild_terrain_group`), when a sprite is one texel
-                // there: RGSS takes one tap from it on (terrain.wgsl's `rotated_grid`).
+                // there: RGSS takes one tap from it on (terrain.wgsl's `rgss_taps`).
                 if self.sprite_textures[0].width() >> self.mipmaps == 1 {
                     self.mipmaps as f32
                 } else {
