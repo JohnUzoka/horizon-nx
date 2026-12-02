@@ -1,28 +1,30 @@
-//! Texture Filtering's RGSS (terrain.wgsl's `rgss_footprint` and `rgss_taps`).
+//! Texture Filtering's RGSS (terrain.wgsl's `RGSS_TAPS`, `rgss_level` and `rgss_taps`).
 use crate::gfx::wgsl_prefix;
 
 /// A sprite texel at 16 texels a sprite, the UV distance the gradients below count in.
 const TEXEL: f32 = 1.0 / 16.0;
 
-/// `rgss_footprint` for each screen gradient pair, as the GPU works it out.
+/// For each screen gradient pair, as the GPU works it out: x `rgss_level`, yz the case's
+/// `RGSS_TAPS` entry (case index modulo 4).
 fn footprints(cases: &[([f32; 2], [f32; 2])]) -> Option<Vec<[f32; 4]>> {
     let (_, device, queue) = crate::gfx::test_gpu::optional_device()?;
-    let footprint = wgsl_prefix::section(
+    let rgss = wgsl_prefix::section(
         wgsl_prefix::TERRAIN,
-        "fn rgss_footprint(",
-        "// RGSS's two taps",
+        "const RGSS_TAPS",
+        "// sampleRGSS's taps, each",
     );
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("RGSS footprint"),
+        label: Some("RGSS level and taps"),
         source: wgpu::ShaderSource::Wgsl(
             format!(
-                "{footprint}\n{}",
+                "{rgss}\n{}",
                 r#"
 @group(0) @binding(0) var<storage, read> cases: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = cases[id.x];
-    out[id.x] = vec4(rgss_footprint(c.xy, c.zw, 1.0 / 16.0), 0.0);
+    var taps = RGSS_TAPS;
+    out[id.x] = vec4(rgss_level(c.xy, c.zw, 1.0 / 16.0), taps[id.x & 3u], 0.0);
 }
 "#
             )
@@ -83,11 +85,12 @@ fn footprints(cases: &[([f32; 2], [f32; 2])]) -> Option<Vec<[f32; 4]>> {
     Some(bytemuck::pod_collect_to_vec(&range[..]))
 }
 
-/// RGSS samples at vanilla's level (sampleRGSS's: the gradients' geometric mean), its two taps
-/// a quarter of the longer gradient each side of the UV: vanilla's taps, at most 3/8 of a texel
-/// apart, don't span the pixel's footprint at a slant, and alias more there.
+/// RGSS is vanilla's sampleRGSS (texture_sampling.glsl): its four rotated-grid taps, in
+/// full-size texels from the UV, at the level of the gradients' geometric mean. A two-tap
+/// footprint along the longer gradient was tried in its place and still looked grainy on the
+/// Switch (rc038).
 #[test]
-fn rgss_taps_span_the_longer_gradient_at_vanillas_level() {
+fn rgss_takes_vanillas_taps_at_vanillas_level() {
     let _gpu = crate::gfx::test_gpu::lock();
     let rotate = |v: [f32; 2], len: f32| [v[0] * len, v[1] * len];
     let cases = [
@@ -104,12 +107,14 @@ fn rgss_taps_span_the_longer_gradient_at_vanillas_level() {
         eprintln!("skipped: no GPU adapter");
         return;
     };
+    // texture_sampling.glsl's offsets, in order.
+    let vanilla_taps = [[0.125, 0.375], [-0.125, -0.375], [0.375, -0.125], [-0.375, 0.125]];
     let length = |v: [f32; 2]| v[0].hypot(v[1]);
-    for ((du, dv), got) in cases.iter().zip(&got) {
+    for (i, ((du, dv), got)) in cases.iter().zip(&got).enumerate() {
         let (a, b) = (length(*du), length(*dv));
-        let vanilla = ((a * b).sqrt() / TEXEL).log2().max(0.0);
-        let major = if a >= b { du } else { dv };
-        let expected = [major[0] / 4.0, major[1] / 4.0, vanilla];
+        // mipLevelExact = max(0, log2(sqrt(minDerivative * maxDerivative) / minPixelSize))
+        let level = ((a.min(b) * a.max(b)).sqrt() / TEXEL).log2().max(0.0);
+        let expected = [level, vanilla_taps[i][0], vanilla_taps[i][1]];
         for (g, e) in got.iter().zip(expected) {
             assert!(
                 (g - e).abs() < 1e-4,
@@ -117,8 +122,8 @@ fn rgss_taps_span_the_longer_gradient_at_vanillas_level() {
             );
         }
     }
-    // The 16:1 slant: vanilla's level 2, the taps 8 full-size texels apart along it.
-    assert!((got[1][2] - 2.0).abs() < 1e-4, "{:?}", got[1]);
+    // The 16:1 slant: level 2, a level finer than half the longer gradient's.
+    assert!((got[1][0] - 2.0).abs() < 1e-4, "{:?}", got[1]);
 }
 
 /// UAM, deko3d's compiler, keeps naga's GLSL loops as loops, one texture fetch per pass: the
@@ -135,7 +140,7 @@ fn rgss_taps_are_written_out() {
         })
     }
     let module = naga::front::wgsl::parse_str(&super::terrain_shader()).unwrap();
-    for name in ["sample_rgss", "rgss_taps", "rgss_footprint"] {
+    for name in ["sample_rgss", "rgss_taps", "rgss_level"] {
         let (_, function) = module
             .functions
             .iter()

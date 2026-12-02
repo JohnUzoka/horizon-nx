@@ -198,9 +198,11 @@ builds.
 RGSS then took four taps in a loop that UAM kept a loop (`BGNLOOP` in its TGSI), one texture
 fetch per pass: 32 registers in `fs_opaque`, against 17 for anisotropic. At a lake and forest
 view (Switch Lite, 1280x720, mipmaps 2, render distance 12) its "World" and "World after culling"
-passes took 58.7 + 41.0 ms against None's 16.6 + 6.6. RGSS now takes two taps, written out, at
-vanilla's level, half a pixel apart along the longer gradient (terrain.wgsl's `rgss_footprint`),
-where vanilla's four span under a texel: 24 registers and no loop in UAM's build of `fs_opaque`.
+passes took 58.7 + 41.0 ms against None's 16.6 + 6.6. RGSS now takes vanilla's four taps at
+vanilla's level, written out (terrain.wgsl's `rgss_taps`): 30 registers and no loop in UAM's
+build of `fs_opaque`. Two taps half a pixel apart along the longer gradient, tried first (rc038),
+brought the world passes there to at most about 26 ms but still looked grainy, so RGSS samples
+as vanilla does.
 
 Forest benchmark, GPU p50 (two runs each; builds of the `deko3d` branch from the same day; the last
 row's also has the GLSL loop fix of `third_party/naga`, about 0.5 ms):

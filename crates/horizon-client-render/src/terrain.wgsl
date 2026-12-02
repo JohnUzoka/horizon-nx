@@ -171,52 +171,42 @@ fn sample_rgss(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: v
     if blend <= 0.0 {
         return sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled);
     }
-    let rgss = rgss_taps(uv, layer, pixel, du, dv, tiled);
+    let rgss = rgss_taps(uv, layer, pixel, du, dv);
     if blend >= 1.0 {
         return rgss;
     }
     return mix(sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled), rgss, blend);
 }
-// Where RGSS's two taps sample: x and y the offset of one from the UV (the other's is minus
-// it), a quarter of the screen gradient that spans more texels; z the mip level both take,
-// vanilla's (the gradients' geometric mean).
-//
-// Vanilla's sampleRGSS (texture_sampling.glsl) takes four taps at that level, offset by at most
-// 3/8 of a full-size texel. Past the first level that is under half a texel of the level they
-// read, where the four average to about the one tap at the UV; seen at a slant, the level is
-// finer than the pixel's footprint along its longer gradient, which the taps don't span. Two
-// taps half a pixel apart along that gradient keep vanilla's level and sharpness and alias less
-// (in a model of grass and water seen from 1.6 blocks up: about a quarter less frame-to-frame
-// error at a slant, below None's), for half the texture fetches.
-fn rgss_footprint(du: vec2<f32>, dv: vec2<f32>, min_pixel: f32) -> vec3<f32> {
+// sampleRGSS's four taps (texture_sampling.glsl), in full-size texels from the UV: a rotated grid.
+const RGSS_TAPS = array(
+    vec2(0.125, 0.375), vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(-0.375, 0.125));
+// sampleRGSS's mip level: the gradients' geometric mean, in full-size texels.
+fn rgss_level(du: vec2<f32>, dv: vec2<f32>, min_pixel: f32) -> f32 {
     let du_len = length(du);
     let dv_len = length(dv);
     let effective = sqrt(min(du_len, dv_len) * max(du_len, dv_len));
-    let major = select(dv, du, du_len >= dv_len);
-    return vec3(major * 0.25, max(0.0, log2(effective / min_pixel)));
+    return max(0.0, log2(effective / min_pixel));
 }
-// RGSS's two taps (`rgss_footprint`). The sprite sampler's mip filter is linear, so a tap at the
-// fractional level mixes the two levels around it. Written out, not looped: UAM (deko3d's
-// compiler) keeps naga's GLSL loop a loop, one texture fetch per pass.
-fn rgss_taps(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: vec2<f32>,
-             tiled: bool) -> vec4<f32> {
-    let taps = rgss_footprint(du, dv, min(pixel.x, pixel.y));
+// sampleRGSS's taps, each at the two mip levels around `rgss_level` mixed by its fraction. The
+// sprite sampler's mip filter is linear, so a tap at the fractional level is that mix: four
+// texture fetches where the shader mix took eight. Written out, not looped: UAM (deko3d's
+// compiler) keeps naga's GLSL loop a loop, one texture fetch per pass, which made RGSS the
+// Switch's slowest option by far (docs/switch.md).
+fn rgss_taps(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: vec2<f32>)
+    -> vec4<f32> {
+    let level = rgss_level(du, dv, min(pixel.x, pixel.y));
     // From this level on the sprite is a single texel (0: the views stop before one is), and
-    // the sampler clamps any level past it to it: there both taps read the same value, so one
-    // tap gives their mean. Distant tiles sit there.
+    // the sampler clamps any level past it to it: there every tap reads the same value, so
+    // one tap gives the four's mean. Distant tiles sit there.
     let single = globals.filtering.z;
-    if single > 0.0 && floor(taps.z) >= single {
-        return sprite_level(uv, layer, floor(taps.z));
+    if single > 0.0 && floor(level) >= single {
+        return sprite_level(uv, layer, floor(level));
     }
-    var a = uv + taps.xy;
-    var b = uv - taps.xy;
-    if tiled {
-        // A distant tile's face repeats its sprite per block: a tap past the sprite's edge reads
-        // the next block's texels, not the clamped edge.
-        a = fract(a);
-        b = fract(b);
-    }
-    return 0.5 * (sprite_level(a, layer, taps.z) + sprite_level(b, layer, taps.z));
+    let a = sprite_level(uv + RGSS_TAPS[0] * pixel, layer, level);
+    let b = sprite_level(uv + RGSS_TAPS[1] * pixel, layer, level);
+    let c = sprite_level(uv + RGSS_TAPS[2] * pixel, layer, level);
+    let d = sprite_level(uv + RGSS_TAPS[3] * pixel, layer, level);
+    return (a + b + c + d) * 0.25;
 }
 // Distant terrain tiles (lod/mesh.rs) count their UVs in blocks past 1: each block takes the
 // sprite again, as separate faces would under the clamped sampler. Sprite UVs in [0, 1] stay.
