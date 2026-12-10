@@ -78,6 +78,24 @@ pub(super) struct Loading {
     pub(super) menu: startup_menu::StartupMenu,
     pub(super) error: Option<Box<dyn std::error::Error>>,
 }
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // Abandoned startup, including quitting the title before Done arrives. Join the
+            // producer first, then drop every queued Loaded bundle (which joins its tail).
+            self.progress.cancel();
+            if let Err(payload) = handle.join() {
+                log::error!(
+                    "Horizon: resource loader panicked during shutdown: {}",
+                    startup_menu::panic_text(payload.as_ref())
+                );
+            }
+            self.loaded.take();
+            while self.receiver.try_recv().is_ok() {}
+        }
+    }
+}
 /// How long the handoff waits for the first title frame before building the
 /// world renderer anyway (a hidden window may never be asked to redraw).
 pub(super) const TITLE_FRAME_WAIT: Duration = Duration::from_secs(1);
@@ -102,7 +120,7 @@ impl Loading {
                     && loaded
                         .rest_loader
                         .as_ref()
-                        .is_none_or(|loader| loader.handle.is_finished())
+                        .is_none_or(WorldRestLoader::is_finished)
             }
             Some(Ok(_)) => self.ready_for_handoff(),
             None => false,
@@ -352,6 +370,13 @@ impl Loading {
         presented
     }
     pub(super) fn finish(&mut self, mut loaded: Loaded) -> Result<Option<split::Split<'static>>> {
+        // Done is published just before the producer returns. Transfer only after joining
+        // it, so dropping the old Loading screen cannot cancel the handed-off generation.
+        if let Some(handle) = self.handle.take() {
+            handle.join().map_err(|payload| {
+                format!("resource loader panicked: {}", startup_menu::panic_text(payload.as_ref()))
+            })?;
+        }
         let handoff_at = Instant::now();
         #[cfg(target_os = "horizon")]
         let local_entry = matches!(&self.menu.pending, Some(PendingWorldEntry::Local { .. }));
@@ -389,7 +414,7 @@ impl Loading {
                     loaded
                         .rest_loader
                         .as_ref()
-                        .is_none_or(|loader| loader.handle.is_finished()),
+                        .is_none_or(WorldRestLoader::is_finished),
                 );
                 horizon_nx::loading_world();
                 present_handoff(renderer, "horizon.loading.renderer")?;

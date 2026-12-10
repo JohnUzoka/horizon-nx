@@ -23,8 +23,13 @@ pub(super) const STAGE_LINES: [&str; 10] = [
 /// The background loader's checkpoint, read by the loading screen each frame.
 #[derive(Clone)]
 pub(super) struct Progress {
-    pub(super) value: Arc<AtomicU32>,
+    checkpoint: Arc<Checkpoint>,
     pub(super) lines: &'static [&'static str],
+}
+#[derive(Default)]
+struct Checkpoint {
+    stage: AtomicU32,
+    cancelled: std::sync::atomic::AtomicBool,
 }
 impl Progress {
     pub(super) fn new() -> Self {
@@ -32,18 +37,28 @@ impl Progress {
     }
     pub(super) fn with(lines: &'static [&'static str]) -> Self {
         Self {
-            value: Arc::new(AtomicU32::new(0)),
+            checkpoint: Arc::new(Checkpoint::default()),
             lines,
         }
     }
+    pub(super) fn cancel(&self) {
+        self.checkpoint.cancelled.store(true, Ordering::Release);
+    }
+    pub(super) fn check(&self) -> Result<()> {
+        if self.checkpoint.cancelled.load(Ordering::Acquire) {
+            Err("resource load cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
     pub(super) fn set(&self, stage: u32) {
-        self.value.store(stage, Ordering::Relaxed);
+        self.checkpoint.stage.store(stage, Ordering::Relaxed);
     }
     pub(super) fn fraction(&self) -> f32 {
-        self.value.load(Ordering::Relaxed) as f32 / (self.lines.len() - 1) as f32
+        self.checkpoint.stage.load(Ordering::Relaxed) as f32 / (self.lines.len() - 1) as f32
     }
     pub(super) fn line(&self) -> &'static str {
-        self.lines[(self.value.load(Ordering::Relaxed) as usize).min(self.lines.len() - 1)]
+        self.lines[(self.checkpoint.stage.load(Ordering::Relaxed) as usize).min(self.lines.len() - 1)]
     }
 }
 
@@ -557,6 +572,7 @@ pub(super) fn load_resources(
     progress: &Progress,
     publish: &mut dyn FnMut(UiResources, &std::path::Path),
 ) -> Result<Loaded> {
+    progress.check()?;
     let load_role: mods::LoadRole = role.into();
     let role = load_role.execution;
     let mut root = resolved.prepared().to_path_buf();
@@ -632,6 +648,7 @@ pub(super) fn load_resources(
     };
     let mut can_rollback = true;
     let (core, loaded_gui, resolved) = loop {
+        progress.check()?;
         let (ui, core) = std::thread::scope(|scope| {
             let core = Step::spawn(scope, core_alongside, "core", || {
                 // A failed pack starts core again from the game's own
@@ -677,6 +694,7 @@ pub(super) fn load_resources(
         );
         resolved = client_reload::stage_texture_atlases(resolved, &texture_atlases);
     };
+    progress.check()?;
     // Every loaded game publishes scalar registry keys, including callers that
     // load a prepared root directly instead of building a mod content overlay.
     crate::game::mods::register_iterated_registries(resolved.prepared())?;
@@ -788,6 +806,7 @@ pub(super) fn load_resources(
     // The block entity renderer's face visibility: the meshes' own, whose
     // shapes already hold their faces, not a second load of the same tables.
     let visibility = pack.context.tables.visibility.clone();
+    progress.check()?;
     let rest_loader = if menu {
         let resources = resources.clone();
         let resource_root = resolved.clone();
@@ -822,12 +841,13 @@ pub(super) fn load_resources(
                     "Horizon: rest-ready after {} ms",
                     started.elapsed().as_millis()
                 );
+                progress.check().map_err(|error| error.to_string())?;
                 write_prepared_files(vanilla_root);
                 Ok(())
             })?;
         Some(WorldRestLoader {
             progress: rest_progress,
-            handle,
+            handle: Some(handle),
         })
     } else {
         let rest = world_rest::load_world_rest(
@@ -865,15 +885,7 @@ pub(super) fn load_resources(
             });
             (game_cpu, textures.join())
         });
-        let game_cpu = match game_cpu {
-            Ok(game_cpu) => game_cpu,
-            Err(error) => {
-                if let Some(tail) = rest_loader {
-                    let _ = tail.handle.join();
-                }
-                return Err(error);
-            }
-        };
+        let game_cpu = game_cpu?;
         log::info!(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
