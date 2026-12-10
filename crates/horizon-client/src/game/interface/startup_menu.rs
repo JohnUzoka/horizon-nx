@@ -2109,6 +2109,8 @@ mod tests {
             pack_error: None,
             started: Instant::now(),
             panorama_rotation: Default::default(),
+            limiter: horizon_client::window::FramerateLimiter::new(0),
+            frame_clock: Default::default(),
             progress: Progress::new(),
             receiver,
             loaded: None,

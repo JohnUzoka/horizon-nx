@@ -115,6 +115,7 @@ comparisons.
 **Video Settings → Performance → Battery Mode** offers **Off**, **On** and **Auto**.
 Off remains the default. On limits a focused world to 60 FPS and menus or an unfocused window
 to 30 FPS; it never raises a lower frame limit chosen elsewhere.
+This also applies to the launch/loading screen and the title menu before world resources finish loading.
 
 On Switch, Auto applies those limits in handheld mode, including on Switch Lite, and removes
 Battery Mode's limit when docked. Docking and undocking take effect on the next frame without

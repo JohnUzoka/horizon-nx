@@ -312,6 +312,8 @@ pub(super) fn run_loading(
         pack_error,
         started,
         panorama_rotation: Default::default(),
+        limiter: horizon_client::window::FramerateLimiter::new(0),
+        frame_clock: Default::default(),
         progress,
         receiver,
         loaded: None,
