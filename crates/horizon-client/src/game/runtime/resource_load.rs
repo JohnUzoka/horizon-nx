@@ -573,8 +573,15 @@ pub(super) fn load_resources(
     resolved = client_reload::stage_texture_atlases(resolved, &texture_atlases);
     // Battery Mode is a client's: a dedicated server keeps its pools whole. Fixed
     // here, before any pool size is read or a pool starts; a later change waits
-    // for the next launch.
-    horizon_threads::sizing::set_battery(settings.horizon.battery && !headless);
+    // for the next launch. Auto resolves the operation mode now, not a saved or
+    // clock/performance mode; platforms without docking leave Auto off.
+    #[cfg(target_os = "horizon")]
+    let handheld = !headless
+        && settings.horizon.battery == horizon_client::graphics::BatteryMode::Auto
+        && horizon_nx::clocks::handheld();
+    #[cfg(not(target_os = "horizon"))]
+    let handheld = false;
+    horizon_threads::sizing::set_battery(settings.horizon.battery.enabled(handheld) && !headless);
     // One pool of workers for every level's streaming, the client's and the
     // server thread's (horizon_threads::jobs), sized before any world opens: the
     // playing count runs, all of them while a world loads. Work in flight is sized
