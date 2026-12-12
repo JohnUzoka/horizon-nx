@@ -155,7 +155,7 @@ impl Instance {
             requested_backends: A::VARIANT.into(),
             supported_backends: A::VARIANT.into(),
             flags: {
-                // workshop: Horizon's renderer drops indirect-call validation outside debug builds
+                // Horizon: Horizon's renderer drops indirect-call validation outside debug builds
                 // when it makes its instance (gfx/device.rs); an instance made from a HAL instance
                 // (wgpu_deko3d's) never sees that descriptor, so apply the same rule here: keep it
                 // only alongside `VALIDATION`, which debug builds set.

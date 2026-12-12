@@ -75,7 +75,7 @@ none and counts as 0.0.0, so any release updates it.
 ## Making a release
 
 The release is built from a committed release branch, with these steps. The helper that once automated
-them lives in the maintainer's own workshop and is not part of this repository.
+them lives in the maintainer's own tooling and is not part of this repository.
 
 1. Build the NRO with `HORIZON_SWITCH_VERSION=VERSION` and `HX_NACP_VERSION=VERSION` set, for example
    `sh packaging/switch/build.sh deko3d /path/to/out/horizon.nro`. The release commit must be checked out

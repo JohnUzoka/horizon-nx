@@ -15,7 +15,7 @@ fn main() {
         apple: { any(target_os = "ios", target_os = "macos") },
         free_unix: { all(unix, not(apple), not(android_platform), not(target_os = "emscripten")) },
         redox: { target_os = "redox" },
-        // workshop: Nintendo Switch homebrew.
+        // Nintendo Switch homebrew.
         horizon_platform: { target_os = "horizon" },
 
         // Native displays. Horizon is in the unix target-family, so the desktop backends must be

@@ -3,7 +3,7 @@ use crate::window::Fullscreen as RootFullscreen;
 
 #[cfg(android_platform)]
 mod android;
-// workshop: Nintendo Switch (Horizon) backend.
+// Nintendo Switch (Horizon) backend.
 #[cfg(horizon_platform)]
 mod horizon;
 #[cfg(ios_platform)]

@@ -6,7 +6,7 @@ mod linux;
 ))]
 pub use linux::*;
 
-// workshop: Nintendo Switch homebrew has no clipboard service; report unsupported.
+// Horizon: Nintendo Switch homebrew has no clipboard service; report unsupported.
 #[cfg(target_os = "horizon")]
 mod horizon;
 #[cfg(target_os = "horizon")]

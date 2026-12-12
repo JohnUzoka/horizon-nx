@@ -1,4 +1,4 @@
-// workshop addition: Nintendo Switch (Horizon) has no system clipboard service reachable from
+// Horizon addition: Nintendo Switch (Horizon) has no system clipboard service reachable from
 // homebrew. Every operation reports the clipboard as unsupported; horizon-client-input already
 // treats a failed `Clipboard::new()` as "no system clipboard" and falls back to its internal
 // pasteboard.

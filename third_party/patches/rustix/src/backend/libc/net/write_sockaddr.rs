@@ -15,7 +15,7 @@ pub(crate) fn encode_sockaddr_v4(v4: &SocketAddrV4) -> c::sockaddr_in {
             target_os = "hurd",
             target_os = "nto",
             target_os = "vita",
-            // workshop: libnx (aarch64 horizon) sockaddr_in has sin_len.
+            // Horizon: libnx (aarch64 horizon) sockaddr_in has sin_len.
             all(target_os = "horizon", target_arch = "aarch64"),
         ))]
         sin_len: core::mem::size_of::<c::sockaddr_in>() as _,

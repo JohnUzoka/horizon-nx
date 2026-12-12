@@ -26,7 +26,7 @@ pub(crate) struct sockaddr_header {
         target_os = "haiku",
         target_os = "nto",
         target_os = "vita",
-        // workshop: libnx (aarch64 horizon) sockaddr is BSD's: sa_len, then a u8 sa_family.
+        // Horizon: libnx (aarch64 horizon) sockaddr is BSD's: sa_len, then a u8 sa_family.
         all(target_os = "horizon", target_arch = "aarch64")
     ))]
     sa_len: u8,
@@ -69,7 +69,7 @@ pub(crate) unsafe fn read_sa_family(storage: *const c::sockaddr) -> u16 {
             target_os = "hurd",
             target_os = "nto",
             target_os = "vita",
-            // workshop: libnx (aarch64 horizon) sockaddr is BSD's.
+            // Horizon: libnx (aarch64 horizon) sockaddr is BSD's.
             all(target_os = "horizon", target_arch = "aarch64")
         ))]
         sa_len: 0_u8,

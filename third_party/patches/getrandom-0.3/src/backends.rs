@@ -136,7 +136,7 @@ cfg_if! {
         mod sanitizer;
         pub use getrandom::*;
     } else if #[cfg(all(target_os = "horizon", target_arch = "aarch64"))] {
-        // workshop: upstream limits this to the 3DS. devkitA64's newlib has arc4random_buf,
+        // Horizon patch: upstream limits this to the 3DS. devkitA64's newlib has arc4random_buf,
         // so the Switch (aarch64) gets the same backend bevy-horizon made for getrandom 0.4.
         mod horizon;
         pub use horizon::*;
