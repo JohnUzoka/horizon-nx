@@ -32,9 +32,6 @@ raw-window-handle = { path = "/src/bevy-horizon/patches/raw-window-handle" }
 # Horizon and sets IovLen = c_int (libnx's msg_iovlen is int). Everything else resolves against
 # the patched libc.
 socket2 = { path = "/src/horizon/third_party/patches/socket2" }
-# if-addrs 0.13.4: locally made. libnx has no getifaddrs, so the posix backends are gated off
-# Horizon and get_if_addrs() returns an empty list; horizon-friends already unwrap_or_default().
-if-addrs = { path = "/src/horizon/third_party/patches/if-addrs" }
 # wgpu 30.0.1 / wgpu-core 30.0.1 / wgpu-core-deps-windows-linux-android 30.0.1: locally made
 # (same edits as bevy-horizon's 29.0.4 patches, re-made on 30.0.1). Adds target_os = "horizon"
 # to the Vulkan backend gates so horizon-hdr's `wgpu::hal::api::Vulkan` and the NVK surface exist.

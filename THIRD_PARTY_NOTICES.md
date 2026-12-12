@@ -140,10 +140,10 @@ uses it ([docs/switch.md](docs/switch.md)). It is licensed under MIT or Apache-2
 patches for the `aarch64-nintendo-horizon` build. Each folder keeps the upstream licence files and
 `Cargo.toml`; the modifications are the ones described beside each entry in that file. Upstream versions
 are the ones `Cargo.lock` locks: `libc` 0.2.190, `getrandom` 0.3.4, `rustix` 1.1.5, `winit` 0.30.13,
-`arboard` 3.6.1, `socket2` 0.5.10, `if-addrs` 0.13.4, `wgpu` 30.0.1, `wgpu-core` 30.0.1,
+`arboard` 3.6.1, `socket2` 0.5.10, `wgpu` 30.0.1, `wgpu-core` 30.0.1,
 `wgpu-core-deps-windows-linux-android` 30.0.1, `libmimalloc-sys` 0.1.49, `fs4` 1.1.0 and `mio` 1.2.4.
 Their licences are MIT, Apache-2.0 or MIT OR Apache-2.0 (`rustix` also Apache-2.0 WITH LLVM-exception,
-`if-addrs` also BSD-3-Clause, `libmimalloc-sys` MIT).
+`libmimalloc-sys` MIT).
 
 The other patches come from the pinned [bevy-horizon](https://github.com/JohnUzoka/bevy-horizon) checkout
 that `packaging/switch/build.sh` fetches, and are not copied here: `getrandom` 0.4.3, `getrandom` 0.2.17,
