@@ -46,7 +46,9 @@ pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
     )?;
     // Use the same parsed argument as explicit --dedicated so installation and
     // hook dispatch see the server role before the game options are validated.
-    if !dir.join("client.txt").exists()
+    // HORIZON_FORCE_CLIENT (build time): start the client without client.txt.
+    if option_env!("HORIZON_FORCE_CLIENT").is_none()
+        && !dir.join("client.txt").exists()
         && !launch.is_information_request()
         && launch.installation_side() != horizon_mod_package::manifest::Side::Server
     {
