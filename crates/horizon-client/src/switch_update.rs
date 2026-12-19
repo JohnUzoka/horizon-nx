@@ -133,6 +133,11 @@ pub fn download_size() -> Option<u64> {
 pub fn start_check() {
     #[cfg(target_os = "horizon")]
     {
+        // HORIZON_NO_UPDATE_CHECK (build time): no update check.
+        if option_env!("HORIZON_NO_UPDATE_CHECK").is_some() {
+            log::info!("Horizon update: no update check (HORIZON_NO_UPDATE_CHECK)");
+            return;
+        }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| spawn("update check", check));
     }
