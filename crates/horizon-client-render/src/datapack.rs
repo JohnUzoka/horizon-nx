@@ -319,10 +319,30 @@ pub fn screen_packs(dir: &Path, resources: &Path) -> Vec<crate::pack_screen::Pac
 /// such folder, and without one nothing here happens.
 pub const NEW_WORLD_PACKS: &str = "new-world-datapacks";
 
+/// Switch: new-world packs in the title's RomFS, used when the game folder has none. Folders
+/// only: zips need `pread`, which `horizon_nx::compat` supports on the SD card only.
+#[cfg(target_os = "horizon")]
+pub const BUNDLED_NEW_WORLD_PACKS: &str = "romfs:/new-world-datapacks";
+
+/// `game_dir`'s [`NEW_WORLD_PACKS`], else [`BUNDLED_NEW_WORLD_PACKS`] on the Switch.
+fn new_world_packs_dir(game_dir: &Path) -> PathBuf {
+    let own = game_dir.join(NEW_WORLD_PACKS);
+    #[cfg(target_os = "horizon")]
+    {
+        let bundled = Path::new(BUNDLED_NEW_WORLD_PACKS);
+        if !own.is_dir() && bundled.is_dir() {
+            let packs: Vec<String> = discover_folder(bundled).into_iter().map(|p| p.id).collect();
+            log::info!("Horizon: data packs for new worlds from {BUNDLED_NEW_WORLD_PACKS}: {packs:?}");
+            return bundled.to_path_buf();
+        }
+    }
+    own
+}
+
 /// Create World's temporary pack folder holding `game_dir`'s [`NEW_WORLD_PACKS`], and their ids,
 /// to show them selected in the Data Packs screen. `None` when there are none.
 pub fn seed_create_world(game_dir: &Path) -> Option<(PathBuf, Vec<String>)> {
-    let from = game_dir.join(NEW_WORLD_PACKS);
+    let from = new_world_packs_dir(game_dir);
     let ids: Vec<String> = discover_folder(&from).into_iter().map(|p| p.id).collect();
     if ids.is_empty() {
         return None;
@@ -342,7 +362,7 @@ pub fn seed_create_world(game_dir: &Path) -> Option<(PathBuf, Vec<String>)> {
 /// A world about to be created without Create World (`--world`, the control socket) gets
 /// `game_dir`'s [`NEW_WORLD_PACKS`]. The game turns on every pack it finds in a world.
 pub fn install_new_world_packs(game_dir: &Path, world: &Path) -> Result<(), String> {
-    let from = game_dir.join(NEW_WORLD_PACKS);
+    let from = new_world_packs_dir(game_dir);
     let exists = |name: &str| world.join(name).exists();
     if !from.is_dir() || exists("level.dat") || exists("level.dat_old") {
         return Ok(());
