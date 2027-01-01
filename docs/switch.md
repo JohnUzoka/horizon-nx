@@ -69,8 +69,8 @@ still unmount filesystems before reaching `appletExit`.
 - **The backend is reported as `Noop`.** wgpu has no name for a backend outside it, so the adapter's
   backend is `Noop`, and a benchmark report's `hardware.gpu` reads `"backend": "noop"`, name
   `Nintendo Switch Tegra X1 (deko3d)`. The device is made from `wgpu_deko3d::instance()`
-  (`gfx/device.rs`), whatever the Graphics API setting says; errors at the renderer's start name it
-  deko3d.
+  (`gfx/device.rs`), whatever a saved `graphicsApi` says, and the graphics screen doesn't offer
+  Graphics API on the Switch; errors at the renderer's start name it deko3d.
 - **GPU Culling is unavailable.** It needs count draws (`MULTI_DRAW_INDIRECT_COUNT`), which the
   backend doesn't offer, so the render thread's walk decides what is drawn (`gpu_culling::supported`).
 - **Frame Generation is unavailable.** Video Settings doesn't offer it on the Switch, and a saved

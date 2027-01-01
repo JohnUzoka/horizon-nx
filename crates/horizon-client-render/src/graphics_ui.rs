@@ -665,27 +665,21 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
     ];
     // The fork forces ticking serial, so Parallel Tick would be a no-op setting. Frame
     // generation isn't offered on the Switch (`FrameGeneration::AVAILABLE`).
+    // A Switch NRO has one graphics driver and macOS one API: nothing to pick there.
+    let one_api = cfg!(any(target_os = "horizon", target_os = "macos"));
     for (_, groups) in &mut pages {
         for (_, rows) in groups {
             rows.retain(|r| match r.item {
                 Item::Horizon(H::ParallelTick) => false,
                 Item::Horizon(H::FrameGeneration) => FrameGeneration::AVAILABLE,
+                Item::Horizon(H::GraphicsApi) => !one_api,
+                // Metal draws flat, without translucent batching, and no count the GPU wrote,
+                // which GPU culling needs.
+                Item::Horizon(H::TranslucentBatching | H::GpuCulling) => {
+                    !cfg!(target_os = "macos")
+                }
                 _ => true,
             });
-        }
-    }
-    // Only Windows and Linux have more than one graphics API, translucent batching (Metal
-    // draws flat) and GPU culling (Metal draws no count the GPU wrote).
-    if cfg!(target_os = "macos") {
-        for (_, groups) in &mut pages {
-            for (_, rows) in groups {
-                rows.retain(|r| {
-                    !matches!(
-                        r.item,
-                        Item::Horizon(H::GraphicsApi | H::TranslucentBatching | H::GpuCulling)
-                    )
-                });
-            }
         }
     }
     pages
