@@ -2714,7 +2714,7 @@ impl Renderer {
             }
             (config, caps.present_modes, hdr_output)
         } else {
-            let format = wgpu::TextureFormat::Bgra8Unorm;
+            let format = split_format(previous.map(|renderer| renderer.config.format));
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC
@@ -13560,6 +13560,18 @@ mod tests {
             Rgba8Unorm
         );
         assert_eq!(surface_format(&[Rgba16Float], Bgra8UnormSrgb), Rgba16Float);
+    }
+    #[test]
+    fn split_views_draw_in_the_format_the_window_can_take() {
+        use super::{split_format, surface_format};
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+        // The Switch's deko3d surface offers only RGBA: BGRA views made every join fail.
+        let deko3d = surface_format(&[Rgba8UnormSrgb, Rgba8Unorm], Bgra8UnormSrgb);
+        assert_eq!(split_format(Some(deko3d)), Rgba8Unorm);
+        // A view made from another view keeps it.
+        assert_eq!(split_format(Some(split_format(Some(deko3d)))), Rgba8Unorm);
+        assert_eq!(split_format(Some(Bgra8Unorm)), Bgra8Unorm);
+        assert_eq!(split_format(None), Bgra8Unorm);
     }
     /// A Wayland surface on a compositor with colour management, as wgpu lists it (Mesa 26.2
     /// ANV on an Intel HD 620 under weston 16): wide formats first. The pre-#1075 choice,

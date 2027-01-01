@@ -200,7 +200,7 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         // In the answering pad's own glyphs, its letters included (`route_pads` reads it so).
         let family = prompt.family.unwrap_or(self.pad.style);
-        let glyphs = Glyphs::of(&self.settings.controller, family);
+        let glyphs = Glyphs::of(&self.settings.controller, family).shown();
         let max = w - 2.0 * SIDE - 2.0 * INNER;
         let rows = answers(atlas, &prompt.choices, glyphs, max);
         let line = line_width(atlas, &rows);

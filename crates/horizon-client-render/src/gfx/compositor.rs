@@ -54,8 +54,9 @@ impl Renderer {
 }
 
 impl Compositor {
-    /// Present offscreen BGRA frames on a compatible surface using their existing device.
-    /// The surface must support COPY_DST and Bgra8Unorm; unsupported surfaces return an error.
+    /// Present offscreen frames on a compatible surface using their existing device.
+    /// The surface must support COPY_DST and the frames' format (`split_format`); unsupported
+    /// surfaces return an error.
     pub fn new(
         surface: wgpu::Surface<'static>,
         adapter: &wgpu::Adapter,
@@ -65,11 +66,14 @@ impl Compositor {
     ) -> Result<Self> {
         let caps = surface.get_capabilities(adapter);
         // ponytail: a plain texture copy needs the offscreen frames' format; a blit pass would
-        // take any surface format (Rgba8Unorm on some Linux drivers).
+        // take any surface format.
         if !caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
             return Err("surface does not support copying offscreen frames".into());
         }
-        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let format = super::split_format(Some(super::surface_format(
+            &caps.formats,
+            wgpu::TextureFormat::Bgra8Unorm,
+        )));
         if !caps.formats.contains(&format) {
             return Err(format!(
                 "splitscreen needs a {format:?} surface; this one offers {:?}",

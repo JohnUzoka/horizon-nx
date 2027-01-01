@@ -228,6 +228,15 @@ pub(crate) fn surface_format(
     .or_else(|| formats.iter().copied().find(|f| !f.is_srgb()))
     .unwrap_or(default)
 }
+/// The format splitscreen's views draw in and its compositor presents, which a texture copy
+/// needs to match: RGBA where the window's surface is (the Switch's deko3d offers no BGRA),
+/// else BGRA.
+pub(crate) fn split_format(window: Option<wgpu::TextureFormat>) -> wgpu::TextureFormat {
+    match window {
+        Some(wgpu::TextureFormat::Rgba8Unorm) => wgpu::TextureFormat::Rgba8Unorm,
+        _ => wgpu::TextureFormat::Bgra8Unorm,
+    }
+}
 /// Whether a format with the adapter's `format` features takes every usage and flag the
 /// passes take of the frame.
 pub(crate) fn draws_frame(format: wgpu::TextureFormatFeatures) -> bool {

@@ -262,7 +262,8 @@ Code asks for a glyph by what the button does, never by a button. The chain runs
 3. **The glyphs** (`pad_glyph::Glyphs`): the family whose art shows, and whether a Nintendo pad goes by its
    letters. The game sets the player's once a frame, `ui.options.pad_glyphs = Glyphs::of(settings, pad)`.
    `Glyphs` is opaque. It is made only by `Glyphs::of(&PadSettings, family)`, from the player's choice,
-   else the pad's family, and the letter setting.
+   else the pad's family, and the letter setting. `Glyphs::shown` draws them despite Glyphs off, only for
+   splitscreen's join and lost-controller questions, which nothing but their buttons answers.
 4. **The art**: `pad_glyph::Glyph` holds the part and the `Glyphs`. `draw`, `width`, `rect` and `art` take
    only a `Glyph`, and `Glyph::label` and `Glyph::color` give its text.
 

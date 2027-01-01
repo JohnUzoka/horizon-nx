@@ -181,6 +181,14 @@ impl Glyphs {
             hidden: settings.glyphs == GlyphStyle::Off,
         }
     }
+    /// These glyphs drawn even with Glyphs: Off, for a question only its buttons can answer
+    /// (splitscreen's join and lost-controller prompts).
+    pub fn shown(self) -> Self {
+        Self {
+            hidden: false,
+            ..self
+        }
+    }
     /// The family the art comes from, for naming it ("Glyphs in use").
     pub fn family(self) -> GlyphStyle {
         self.family
@@ -670,6 +678,15 @@ mod tests {
         // A player who chose Xbox glyphs sees them, though the Nintendo pad is read by letters.
         let chosen = PadSettings::parse("glyphs:xbox\nnintendoLetters:true\n");
         assert_eq!(label(&chosen, GlyphStyle::Nintendo), "A");
+        // Off hides them, but a question only its buttons answer still names them.
+        let off = PadSettings::parse("glyphs:off\nnintendoLetters:true\n");
+        let asked = Glyphs::of(&off, GlyphStyle::Nintendo).shown();
+        let confirm = Glyph::menu(MenuJob::Confirm, asked);
+        assert_eq!(confirm.label(), "A");
+        let atlas = atlas();
+        let mut batch = HudBatch::scratch([640, 480]);
+        draw(&mut batch, &atlas, confirm, 10.0, 20.0);
+        assert!(!quads(&batch).is_empty());
     }
 
     #[test]
