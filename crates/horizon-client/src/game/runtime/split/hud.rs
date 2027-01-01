@@ -135,6 +135,40 @@ pub(super) fn lost_prompt(name: &str) -> Prompt {
     }
 }
 
+/// A prompt on a view, in GUI px: its plate, its title, its answers and where the first
+/// answer's glyph goes.
+struct Layout {
+    rect: [f32; 4],
+    title: String,
+    rows: Vec<HintRow>,
+    x: f32,
+}
+
+impl Layout {
+    /// The answer a tap at `at` gives: the plate's width shared between its answers, each
+    /// taking half the room to its neighbours.
+    fn answer_at(
+        &self,
+        atlas: &HudAtlas,
+        choices: &[(MenuJob, String)],
+        at: (f32, f32),
+    ) -> Option<MenuJob> {
+        let [px, py, pw, ph] = self.rect;
+        if !(px..px + pw).contains(&at.0) || !(py..py + ph).contains(&at.1) {
+            return None;
+        }
+        let mut x = self.x;
+        for (row, (job, _)) in self.rows.iter().zip(choices) {
+            x += advance(atlas, row);
+            if at.0 < x + after(row) / 2.0 {
+                return Some(*job);
+            }
+            x += after(row);
+        }
+        choices.last().map(|(job, _)| *job)
+    }
+}
+
 impl Game<'_> {
     /// P1 opens Setup; another player opens profiles to switch identity.
     pub(in crate::game) fn open_split_settings(&mut self) {
@@ -146,11 +180,49 @@ impl Game<'_> {
         self.open_options_at(false, page);
     }
 
+    /// The answer a tap at `at` (this view's physical px) gives the join strip.
+    pub(super) fn join_tap(&self, at: PhysicalPosition<f64>) -> Option<MenuJob> {
+        let prompt = self
+            .split_hud
+            .prompt
+            .as_ref()
+            .filter(|p| p.ask == Ask::Join)?;
+        let batch = self.gui_batch()?;
+        let (top, _) = tops(&self.ui.room, true);
+        let strip = self.prompt_layout(prompt, (batch.width, batch.height), top);
+        let at = (at.x as f32 / batch.scale, at.y as f32 / batch.scale);
+        strip.answer_at(&self.gui.atlas, &prompt.choices, at)
+    }
+
+    /// `prompt` laid out on a view `w` by `h` GUI px: a join strip at `top`, a lost
+    /// controller's question in the middle.
+    fn prompt_layout(&self, prompt: &Prompt, (w, h): (f32, f32), top: f32) -> Layout {
+        let atlas = &self.gui.atlas;
+        // In the answering pad's own glyphs, its letters included (`route_pads` reads it so).
+        let family = prompt.family.unwrap_or(self.pad.style);
+        let glyphs = Glyphs::of(&self.settings.controller, family);
+        let max = w - 2.0 * SIDE - 2.0 * INNER;
+        let rows = answers(atlas, &prompt.choices, glyphs, max);
+        let line = line_width(atlas, &rows);
+        let title = ellipsize(atlas, &prompt.title, max).into_owned();
+        let pw = HudBatch::text_width(atlas, &title).ceil().max(line) + 2.0 * INNER;
+        let px = ((w - pw) / 2.0).floor();
+        let py = match prompt.ask {
+            Ask::Join => top,
+            Ask::Lost => ((h - STRIP) / 2.0).floor(),
+        };
+        Layout {
+            rect: [px, py, pw, STRIP],
+            x: (px + (pw - line) / 2.0).floor(),
+            title,
+            rows,
+        }
+    }
+
     /// Splitscreen over this player's view, above the other toasts (`ToastManager`'s slots).
     pub(in crate::game) fn draw_split_hud(&mut self, batch: &mut HudBatch, hidden: bool) {
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
-        let width = |text: &str| HudBatch::text_width(atlas, text).ceil();
         // The badge, top left: who, and a moment where. F1 hides it with the rest of the HUD.
         if let (false, Some(badge)) = (hidden, &self.split_hud.badge) {
             let place = self.split_hud.place.as_ref();
@@ -166,31 +238,18 @@ impl Game<'_> {
         let (top, notice_top) = tops(&self.ui.room, below_strip);
         // A question: centred over the view dimmed, or a strip at the top (a controller joining).
         if let Some(prompt) = &self.split_hud.prompt {
-            // Join and lost-controller questions are answered by a controller nobody holds yet,
-            // whose letters aren't read yet: by places (docs/controllers.md, Nintendo pads).
-            let family = prompt.family.unwrap_or(self.pad.style);
-            let places = Glyphs::unheld(&self.settings.controller, family);
-            let dim = prompt.ask != Ask::Join;
-            if dim {
+            if prompt.ask != Ask::Join {
                 batch.fill(atlas, 0.0, 0.0, w, h, rgba(0, 0, 0, 120));
             }
-            let max = w - 2.0 * SIDE - 2.0 * INNER;
-            let rows = answers(atlas, &prompt.choices, places, max);
-            let line = line_width(atlas, &rows);
-            let title = ellipsize(atlas, &prompt.title, max);
-            let pw = width(&title).max(line) + 2.0 * INNER;
-            let (px, py) = (
-                ((w - pw) / 2.0).floor(),
-                if dim {
-                    ((h - STRIP) / 2.0).floor()
-                } else {
-                    top
-                },
-            );
-            plate::draw(batch, atlas, Plate::Notice, [px, py, pw, STRIP]);
-            let tx = (px + (pw - width(&title)) / 2.0).floor();
+            let Layout {
+                rect: rect @ [px, py, pw, _],
+                title,
+                rows,
+                mut x,
+            } = self.prompt_layout(prompt, (w, h), top);
+            plate::draw(batch, atlas, Plate::Notice, rect);
+            let tx = (px + (pw - HudBatch::text_width(atlas, &title).ceil()) / 2.0).floor();
             batch.text(atlas, &title, tx, py + 6.0, rgba(255, 255, 255, 255), true);
-            let mut x = (px + (pw - line) / 2.0).floor();
             let y = py + 20.0;
             for row in &rows {
                 // `x` is where the glyph draws; its art, and the row, start a pixel left.
@@ -286,6 +345,30 @@ mod tests {
             assert_eq!(row.glyphs, [Glyph::menu(job, places)]);
             assert!(row.caption.ends_with(ELLIPSIS) && row.caption.len() < what.len());
         }
+    }
+
+    #[test]
+    fn a_tap_on_the_join_strip_gives_the_answer_under_it() {
+        let atlas = HudAtlas::build(&horizon_client::resource_source::ResourceSource::directory(
+            "/nonexistent".into(),
+        ))
+        .unwrap();
+        let rows = answers(&atlas, &choices(), Glyphs::default(), f32::INFINITY);
+        let strip = Layout {
+            rect: [0.0, 18.0, line_width(&atlas, &rows), STRIP],
+            x: 0.0,
+            title: String::new(),
+            rows,
+        };
+        let tap = |x: f32, y: f32| strip.answer_at(&atlas, &choices(), (x, y));
+        // The middle of each answer's glyph and words.
+        let mut x = 0.0;
+        for (row, (job, _)) in strip.rows.iter().zip(choices()) {
+            assert_eq!(tap(x + advance(&atlas, row) / 2.0, 35.0), Some(job));
+            x += advance(&atlas, row) + after(row);
+        }
+        assert_eq!(tap(1.0, 17.0), None);
+        assert_eq!(tap(strip.rect[2] + 1.0, 35.0), None);
     }
 
     #[test]

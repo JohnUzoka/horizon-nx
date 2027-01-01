@@ -277,8 +277,9 @@ back and drops, X swaps the offhand, Y opens the inventory, and every glyph
 shows those letters: the binds list, the gameplay guide, the glyphs on declared
 buttons, notices and the on-screen keyboard's hints. Letter mode is part of the
 player's resolved glyph style, so nothing that draws a glyph handles it
-([ui-kit.md](ui-kit.md)). Splitscreen's join and lost-controller prompts, which
-a controller nobody holds yet answers, stay by places. Controller Settings > Device > Nintendo Buttons picks one: By
+([ui-kit.md](ui-kit.md)). Splitscreen's join and lost-controller prompts follow it too: a
+controller nobody holds yet is read by its letters when it goes by them, and a join prompt can
+also be answered by tapping it. Controller Settings > Device > Nintendo Buttons picks one: By
 Position or By Letter, saved as `nintendoLetters:true|false` in
 `horizon-controller.txt`. By position unless changed (a build for the Switch
 itself goes by letters). The row is always there, like the DualSense rows

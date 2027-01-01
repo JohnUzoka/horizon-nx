@@ -249,6 +249,19 @@ impl<T: 'static> EventLoop<T> {
                         &self.window_target,
                     );
                 }
+                // Before the buttons and wheel, so a click lands where the mouse is.
+                if let Some((x, y)) = events.cursor_moved {
+                    event_handler(
+                        event::Event::WindowEvent {
+                            window_id: id,
+                            event: event::WindowEvent::CursorMoved {
+                                device_id: event::DeviceId::dummy(),
+                                position: (x, y).into(),
+                            },
+                        },
+                        &self.window_target,
+                    );
+                }
                 for (state, button) in events.mouse_buttons {
                     event_handler(
                         event::Event::WindowEvent {
@@ -275,24 +288,19 @@ impl<T: 'static> EventLoop<T> {
                         &self.window_target,
                     );
                 }
-                if let Some((x, y)) = events.cursor_moved {
+                for touch in events.touch {
+                    // The game reads `CursorMoved` for the HUD cursor and `MouseInput` for
+                    // clicks. Bridge touch into both so menus are usable with the touchscreen.
+                    // `Started`/`Moved` move the cursor, `Started` presses, `Ended` releases.
+                    // The `Touch` event goes first, so a handler that takes the tap can drop
+                    // the click that follows it.
                     event_handler(
                         event::Event::WindowEvent {
                             window_id: id,
-                            event: event::WindowEvent::CursorMoved {
-                                device_id: event::DeviceId::dummy(),
-                                position: (x, y).into(),
-                            },
+                            event: event::WindowEvent::Touch(touch),
                         },
                         &self.window_target,
                     );
-                }
-                for touch in events.touch {
-                    // The game reads `CursorMoved` for the HUD cursor and `MouseInput` for
-                    // clicks; it ignores `WindowEvent::Touch`. Bridge touch into both so menus
-                    // are usable with the touchscreen. `Started`/`Moved` move the cursor,
-                    // `Started` presses, `Ended` releases. The `Touch` event is still delivered
-                    // for any handler that wants it.
                     if touch.phase != event::TouchPhase::Ended {
                         event_handler(
                             event::Event::WindowEvent {
@@ -323,13 +331,6 @@ impl<T: 'static> EventLoop<T> {
                             &self.window_target,
                         );
                     }
-                    event_handler(
-                        event::Event::WindowEvent {
-                            window_id: id,
-                            event: event::WindowEvent::Touch(touch),
-                        },
-                        &self.window_target,
-                    );
                 }
             }
             // Relative pointer motion is a device event: the game reads it for the camera when the

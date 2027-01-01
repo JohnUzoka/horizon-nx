@@ -281,6 +281,8 @@ fn hid_key_named(usage: u32) -> Option<NamedKey> {
 pub struct InputState {
     last_mouse_sampling: u64,
     last_mouse_buttons: u32,
+    /// The last sampled pointer position, to report the cursor only when the mouse does something.
+    last_mouse_pos: Option<(i32, i32)>,
     last_kb_sampling: u64,
     last_keys: [u64; 4],
     last_modifiers: u64,
@@ -300,6 +302,7 @@ impl InputState {
         Self {
             last_mouse_sampling: 0,
             last_mouse_buttons: 0,
+            last_mouse_pos: None,
             last_kb_sampling: 0,
             last_keys: [0; 4],
             last_modifiers: 0,
@@ -333,10 +336,19 @@ impl InputState {
                     out.mouse_motion =
                         Some(out.mouse_motion.map_or((dx, dy), |(x, y)| (x + dx, y + dy)));
                 }
-                if state.x != 0 || state.y != 0 {
+                // HID samples an idle mouse too; re-sending its position would keep pulling the
+                // cursor back from where a controller or a finger put it. A click or scroll
+                // reports it as well, so it lands where the mouse is.
+                let at = (state.x, state.y);
+                let moved = self.last_mouse_pos.is_some_and(|last| last != at)
+                    || state.delta_x != 0
+                    || state.delta_y != 0;
+                // (0, 0) is no mouse: the first position after it is where it starts, not a move.
+                self.last_mouse_pos = (at != (0, 0)).then_some(at);
+                let changed = state.buttons ^ self.last_mouse_buttons;
+                if at != (0, 0) && (moved || changed != 0 || state.wheel_delta_y != 0) {
                     out.cursor_moved = Some((f64::from(state.x), f64::from(state.y)));
                 }
-                let changed = state.buttons ^ self.last_mouse_buttons;
                 for (bit, button) in [
                     (HID_MOUSE_LEFT, MouseButton::Left),
                     (HID_MOUSE_RIGHT, MouseButton::Right),

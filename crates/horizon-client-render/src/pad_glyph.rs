@@ -152,10 +152,9 @@ impl GlyphArt for HorizonArt {
 }
 
 /// The glyphs a player sees: a pad family's art, and whether a Nintendo pad goes by its letters.
-/// Opaque: it is only made from the settings and the pad (`of`), or by the one named exception
-/// (`unheld`), so nothing can drop the letter setting. Letter mode is part of it, and callers
-/// never handle it: the game already reads such a pad as parts (`PadState::by_letter`), and a
-/// glyph shows the button that plays its part.
+/// Opaque: it is only made from the settings and the pad (`of`), so nothing can drop the letter
+/// setting. Letter mode is part of it, and callers never handle it: the game already reads such
+/// a pad as parts (`PadState::by_letter`), and a glyph shows the button that plays its part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glyphs {
     family: GlyphStyle,
@@ -179,17 +178,6 @@ impl Glyphs {
         Self {
             family: shown,
             letters: shown == GlyphStyle::Nintendo && settings.by_letter(family),
-            hidden: settings.glyphs == GlyphStyle::Off,
-        }
-    }
-    /// The glyphs for a pad of `family` by the buttons' places, whatever the letter setting. Only
-    /// for a question a controller nobody holds yet answers (splitscreen's join and
-    /// lost-controller prompts): it isn't playing, so its letters aren't read yet
-    /// (docs/controllers.md, Nintendo pads).
-    pub fn unheld(settings: &PadSettings, family: GlyphStyle) -> Self {
-        Self {
-            family: settings.glyphs.resolve(family),
-            letters: false,
             hidden: settings.glyphs == GlyphStyle::Off,
         }
     }
@@ -682,9 +670,6 @@ mod tests {
         // A player who chose Xbox glyphs sees them, though the Nintendo pad is read by letters.
         let chosen = PadSettings::parse("glyphs:xbox\nnintendoLetters:true\n");
         assert_eq!(label(&chosen, GlyphStyle::Nintendo), "A");
-        // A controller nobody holds yet is asked by places.
-        let unheld = Glyphs::unheld(&settings(true), GlyphStyle::Nintendo);
-        assert_eq!(Glyph::menu(MenuJob::Confirm, unheld).label(), "B");
     }
 
     #[test]

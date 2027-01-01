@@ -262,7 +262,7 @@ Code asks for a glyph by what the button does, never by a button. The chain runs
 3. **The glyphs** (`pad_glyph::Glyphs`): the family whose art shows, and whether a Nintendo pad goes by its
    letters. The game sets the player's once a frame, `ui.options.pad_glyphs = Glyphs::of(settings, pad)`.
    `Glyphs` is opaque. It is made only by `Glyphs::of(&PadSettings, family)`, from the player's choice,
-   else the pad's family, and the letter setting, or by `Glyphs::unheld`, the exception below.
+   else the pad's family, and the letter setting.
 4. **The art**: `pad_glyph::Glyph` holds the part and the `Glyphs`. `draw`, `width`, `rect` and `art` take
    only a `Glyph`, and `Glyph::label` and `Glyph::color` give its text.
 
@@ -289,11 +289,6 @@ let back = self.menu_glyph(MenuJob::Back);
 // In the render crate, with the glyphs the game passed in (`ui.options.pad_glyphs`):
 let keys = [MenuJob::PagePrev, MenuJob::PageNext].map(|job| Glyph::menu(job, glyphs));
 ```
-
-The one exception is `Glyphs::unheld(&settings, family)`, for splitscreen's join and lost-controller
-prompts. They are answered by a controller nobody holds yet, whose letters aren't read yet, so they show its
-family's buttons by their places ([controllers.md](controllers.md)). A join prompt uses the joining pad's
-family.
 
 ### Glyph tests
 

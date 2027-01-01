@@ -179,7 +179,12 @@ impl Split<'_> {
         self.pads.adopt(&mut self.host.pad);
         for event in self.pads.events() {
             match event {
-                PadEvent::Press(id, button) => presses.push((id, button)),
+                // A pad nobody holds answers as one being played reads: a Nintendo pad
+                // going by its letters joins with its A.
+                PadEvent::Press(id, button) => {
+                    let letters = self.host.settings.controller.by_letter(self.pads.style(id));
+                    presses.push((id, if letters { button.by_letter() } else { button }));
+                }
                 PadEvent::Gone(id) => self.pad_gone(id),
                 PadEvent::Back(id) => {
                     if let Some(k) = self.lost.iter().position(|l| l.id == id) {
@@ -193,6 +198,12 @@ impl Split<'_> {
         // Presses in another window aren't asking to join this one.
         if !self.host.pad_has_window() {
             presses.clear();
+        }
+        // A tap on the join strip answers for the controller waiting longest.
+        if let Some(job) = self.tapped.take()
+            && let Some(&(id, _)) = self.offers.first()
+        {
+            presses.push((id, job.button()));
         }
         for (id, button) in presses {
             if Some(id) == self.p1_pad.owner || self.guests.iter().any(|g| g.pad == Some(id)) {

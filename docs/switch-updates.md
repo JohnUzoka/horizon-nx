@@ -92,6 +92,14 @@ existing tag `vVERSION`, not as a pre-release:
 
 `gh release create vVERSION --verify-tag --notes-file RELEASE-NOTES.md horizon.nro horizon.nro.sha256 release.json horizon-switch-VERSION.zip`
 
+Attach the PC preparer too (`horizon-prepare-<minecraft>-<platform>`: Windows x64, Linux x64, macOS
+arm64 and x64), and point new installs at it: upstream's latest preparer may make files for a newer
+Minecraft version than the Switch build reads. Each kit is `horizon-prepare`, the sources it reads
+(`tools`, `mods/horizon/src/test/java`, `crates/horizon-prepare`, `research-lock.json`, `LICENSE`,
+`LICENSES`, as `xtask`'s release folders) and an `exporters/` bundle from
+`horizon-prepare compile-exporters` (JDK 25), so players need only their launcher's Java. The binaries
+cross-compile with `cargo zigbuild`. Extra assets don't affect the updater.
+
 
 A development build counts as 0.0.0, so the first release can already be tested: a Switch running a
 development build offers it, installs it, and its next launch says it was updated and names the

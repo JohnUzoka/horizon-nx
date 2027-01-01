@@ -17,9 +17,9 @@
 //! player: that needs GPU textures, input and audio shared across processes.
 //!
 //! Controllers: P1's is the first used in a menu. In P1's world a controller it isn't using
-//! pressing a button is offered to join, on every view (A joins, Y gives it to P1, B says no); a
-//! controller that disconnects leaves its player waiting, its view dimmed, until it comes back
-//! or another takes over (`pads`).
+//! pressing a button is offered to join, on every view (A joins, Y gives it to P1, B says no, or
+//! tap the answer); a controller that disconnects leaves its player waiting, its view dimmed,
+//! until it comes back or another takes over (`pads`).
 //!
 //! Horizon Settings > Splitscreen... enables joining (off by default).
 //! `HORIZON_SPLIT=N` (testing) enables it too, and
@@ -31,7 +31,7 @@ use super::{
     pad::{PadId, PadRouter},
     start_game,
 };
-use horizon_client::gamepad::Button;
+use horizon_client::gamepad::{Button, MenuJob};
 use horizon_client::split_layout::{self as layout, MAX_PLAYERS, Placement, Spot, View};
 use horizon_client::{Result, gfx::compositor::Compositor, widgets};
 use std::{
@@ -43,7 +43,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize},
-    event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent},
     event_loop::ActiveEventLoop,
     monitor::MonitorHandle,
     window::WindowId,
@@ -172,6 +172,10 @@ pub(super) struct Split<'a> {
     offers: Vec<(PadId, Instant)>,
     /// Players whose controller disconnected, longest waiting first.
     lost: Vec<pads::Lost<PadId>>,
+    /// An answer tapped on the join strip, for the next `route_pads`.
+    tapped: Option<MenuJob>,
+    /// A tap the strip took: the click the Switch makes of it goes nowhere.
+    tap_click: bool,
 }
 
 impl<'a> Split<'a> {
@@ -224,6 +228,8 @@ impl<'a> Split<'a> {
             fresh: Vec::new(),
             offers: Vec::new(),
             lost: Vec::new(),
+            tapped: None,
+            tap_click: false,
         }
     }
 
@@ -311,6 +317,25 @@ impl<'a> Split<'a> {
         let [x, y] = self.views().get(self.focus).map_or([0, 0], |v| v.1);
         let at = self.cursor;
         PhysicalPosition::new(at.x - f64::from(x), at.y - f64::from(y))
+    }
+
+    /// The answer a tap at `at` in window `id` gives the join strip on a player's view there.
+    fn join_tap(&self, id: WindowId, at: PhysicalPosition<f64>) -> Option<MenuJob> {
+        if self.surfaces.is_empty() {
+            return self.host.join_tap(at);
+        }
+        let surface = self.surfaces.iter().position(|s| s.window.id() == id)?;
+        let (player, at) = self
+            .views()
+            .iter()
+            .enumerate()
+            .find_map(|(i, (s, [x, y], size))| {
+                let at = PhysicalPosition::new(at.x - f64::from(*x), at.y - f64::from(*y));
+                let inside = (0.0..f64::from(size.width)).contains(&at.x)
+                    && (0.0..f64::from(size.height)).contains(&at.y);
+                (*s == surface && inside).then_some((i, at))
+            })?;
+        self.game(player)?.join_tap(at)
     }
 
     /// Player `i`'s name (0 = P1).
@@ -617,6 +642,28 @@ impl ApplicationHandler for Split<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let WindowEvent::Touch(Touch {
+            phase: TouchPhase::Started,
+            location,
+            ..
+        }) = event
+            && let Some(job) = self.join_tap(id, location)
+        {
+            self.tapped = Some(job);
+            // Only the Switch makes a click of a touch (its winit patch), after the touch.
+            self.tap_click = cfg!(target_os = "horizon");
+            return;
+        }
+        if self.tap_click
+            && let WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } = event
+        {
+            self.tap_click = state == ElementState::Pressed;
+            return;
+        }
         if self.surfaces.is_empty() {
             return self.host.window_event(event_loop, id, event);
         }
