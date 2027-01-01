@@ -5,8 +5,14 @@ fn main() {
     if target_os == "horizon" {
         println!("cargo:rustc-link-search=native=/opt/devkitpro/libnx/lib");
         println!("cargo:rustc-link-search=native=/opt/devkitpro/portlibs/switch/lib");
-        println!("cargo:rustc-link-search=native=/opt/devkitpro/devkitA64/aarch64-none-elf/lib/pic");
-        println!("cargo:rustc-link-search=native={}/pic", gcc_dir().display());
+        println!(
+            "cargo:rustc-link-search=native={}",
+            pic_or_default("/opt/devkitpro/devkitA64/aarch64-none-elf/lib").display()
+        );
+        println!(
+            "cargo:rustc-link-search=native={}",
+            pic_or_default(gcc_dir()).display()
+        );
         println!("cargo:rustc-link-lib=nx");
         println!("cargo:rustc-link-lib=sysbase");
         println!("cargo:rustc-link-lib=c");
@@ -18,9 +24,16 @@ fn main() {
     }
 }
 
+/// devkitA64 up to GCC 16.1 keeps position-independent libraries in `pic/`; later releases
+/// build the default ones so (libnx's own `switch.specs` links them `-pie -z text`).
+fn pic_or_default(lib: impl Into<PathBuf>) -> PathBuf {
+    let lib = lib.into();
+    let pic = lib.join("pic");
+    if pic.is_dir() { pic } else { lib }
+}
+
 /// devkitA64's GCC folder (libgcc): `lib/gcc/aarch64-none-elf/<version>`, whichever version the
-/// toolchain has (16.1.0 when devkitPro's packages are current; devkitPro's Docker image can be
-/// older), the newest if there are several.
+/// toolchain has, the newest if there are several.
 fn gcc_dir() -> PathBuf {
     let root = PathBuf::from("/opt/devkitpro/devkitA64/lib/gcc/aarch64-none-elf");
     let version = |p: &PathBuf| -> Vec<u32> {
@@ -33,7 +46,7 @@ fn gcc_dir() -> PathBuf {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.join("pic").is_dir())
+        .filter(|p| p.join("libgcc.a").is_file())
         .max_by_key(version)
         .unwrap_or_else(|| root.join("16.1.0"))
 }
