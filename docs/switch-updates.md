@@ -94,11 +94,16 @@ existing tag `vVERSION`, not as a pre-release:
 
 Attach the PC preparer too (`horizon-prepare-<minecraft>-<platform>`: Windows x64, Linux x64, macOS
 arm64 and x64), and point new installs at it: upstream's latest preparer may make files for a newer
-Minecraft version than the Switch build reads. Each kit is `horizon-prepare`, the sources it reads
-(`tools`, `mods/horizon/src/test/java`, `crates/horizon-prepare`, `research-lock.json`, `LICENSE`,
-`LICENSES`, as `xtask`'s release folders) and an `exporters/` bundle from
-`horizon-prepare compile-exporters` (JDK 25), so players need only their launcher's Java. The binaries
-cross-compile with `cargo zigbuild`. Extra assets don't affect the updater.
+Minecraft version than the Switch build reads. Cross-compile `horizon-prepare` for the four
+targets with `cargo zigbuild`, make an exporter bundle with `horizon-prepare compile-exporters`
+(JDK 25, so players need only their launcher's Java), then:
+
+`sh packaging/switch/preparer/kits.sh TARGET_DIR EXPORTERS OUT`
+
+Each kit holds the program, the sources it reads, the bundle, and the script players run
+(`Prepare.bat`, `Prepare.command`, `prepare.sh`). The scripts name the server jar of the pinned
+version: update that URL with `research-lock.json`. Extra assets don't affect the updater.
+
 
 
 A development build counts as 0.0.0, so the first release can already be tested: a Switch running a
