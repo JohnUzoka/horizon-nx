@@ -110,6 +110,11 @@ pub struct Setting {
 /// What the chosen value does, for a setting whose values each do something different.
 fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
     Some(match opt {
+        Opt::PadAimAssist => match pad.aim_assist {
+            gamepad::AimAssist::Off => "horizon.options.aim_assist.off.about",
+            gamepad::AimAssist::Gentle => "horizon.options.aim_assist.gentle.about",
+            gamepad::AimAssist::Lock => "horizon.options.aim_assist.lock.about",
+        },
         Opt::PadGyro => match pad.gyro {
             gamepad::GyroMode::Off => "horizon.options.gyro.off.about",
             gamepad::GyroMode::Always => "horizon.options.gyro.always.about",
@@ -219,7 +224,7 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
         option(Opt::PadInvertY, "Turn the view the other way, up and down."),
         option(
             Opt::PadAimAssist,
-            "Near a hostile mob, the view turns slower and leans toward it while you turn. Only in your own worlds.",
+            "Helps you aim at hostile mobs, in your own worlds only.",
         ),
         option(
             Opt::PadLookDeadzone,
@@ -453,7 +458,6 @@ impl Item {
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),
             Item::Option(Opt::PadInvertY) => Some(c.invert_y),
-            Item::Option(Opt::PadAimAssist) => Some(c.aim_assist),
             Item::Option(Opt::PadCraftOnServers) => Some(c.craft_on_servers),
             _ => None,
         }
@@ -1270,6 +1274,10 @@ mod tests {
             for gyro in gamepad::GyroMode::ALL {
                 settings.controller.gyro = gyro;
                 lang::get(choice_description(Opt::PadGyro, &settings.controller).unwrap());
+            }
+            for aim in gamepad::AimAssist::ALL {
+                settings.controller.aim_assist = aim;
+                lang::get(choice_description(Opt::PadAimAssist, &settings.controller).unwrap());
             }
             let context = Context::default();
             for which in [

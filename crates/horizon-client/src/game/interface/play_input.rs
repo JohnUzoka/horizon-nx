@@ -494,6 +494,7 @@ impl Game<'_> {
     pub(super) fn input_look(&mut self, seconds: f32) {
         self.pad_look(seconds);
         self.drag_look_tick();
+        self.aim_lock_tick(seconds);
     }
 
     /// The keyboard or mouse acted in play (a key or button pressed): it has control again, though

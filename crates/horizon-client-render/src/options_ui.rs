@@ -917,7 +917,11 @@ impl Opt {
             }),
             Opt::PadInvertX => on_off(s.controller.invert_x),
             Opt::PadInvertY => on_off(s.controller.invert_y),
-            Opt::PadAimAssist => on_off(s.controller.aim_assist),
+            Opt::PadAimAssist => tr(match s.controller.aim_assist {
+                gamepad::AimAssist::Off => "options.off",
+                gamepad::AimAssist::Gentle => "horizon.options.aim_assist.gentle",
+                gamepad::AimAssist::Lock => "horizon.options.aim_assist.lock",
+            }),
             Opt::PadGyro => tr(match s.controller.gyro {
                 gamepad::GyroMode::Off => "options.off",
                 gamepad::GyroMode::Always => "horizon.options.gyro.always",
@@ -1258,7 +1262,14 @@ impl Opt {
             }
             Opt::PadInvertX => s.controller.invert_x = !s.controller.invert_x,
             Opt::PadInvertY => s.controller.invert_y = !s.controller.invert_y,
-            Opt::PadAimAssist => s.controller.aim_assist = !s.controller.aim_assist,
+            Opt::PadAimAssist => {
+                let all = gamepad::AimAssist::ALL;
+                let i = all
+                    .iter()
+                    .position(|m| *m == s.controller.aim_assist)
+                    .unwrap_or(0) as u8;
+                s.controller.aim_assist = all[usize::from(next(i, all.len() as u8))];
+            }
             Opt::PadGyro => {
                 let all = gamepad::GyroMode::ALL;
                 let i = all

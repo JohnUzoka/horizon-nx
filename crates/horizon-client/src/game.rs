@@ -1089,6 +1089,8 @@ struct Game<'a> {
     right_click_emulation: horizon_client_input::mouse::RightClickEmulation,
     /// The finger turning the view on the Switch's screen (`world_touch`).
     drag_look: horizon_client::touch::drag::DragLook,
+    /// The mob the lock-on holds (`aim_lock_tick`).
+    aim_lock: horizon_client::aim::Lock,
     /// A finger that was taken: the click the Switch makes of it is dropped.
     touch_click: bool,
     left: bool,
@@ -10666,6 +10668,7 @@ impl<'a> Game<'a> {
             drag_button: None,
             right_click_emulation: Default::default(),
             drag_look: Default::default(),
+            aim_lock: Default::default(),
             touch_click: false,
             left: false,
             right: false,

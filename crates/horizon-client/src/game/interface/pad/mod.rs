@@ -885,6 +885,7 @@ impl Game<'_> {
             // Keep motion separate from the stick's cinematic easing: it must not continue
             // turning the view after a trigger is released or gyro loses eligibility.
             let (gyro_yaw, gyro_pitch) = self.pad_gyro(seconds, scoping);
+            self.aim_lock.push([gyro_yaw.into(), gyro_pitch.into()]);
             (yaw + f64::from(gyro_yaw), pitch + f64::from(gyro_pitch))
         };
         if yaw == 0.0 && pitch == 0.0 {
