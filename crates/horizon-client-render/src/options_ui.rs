@@ -341,6 +341,7 @@ impl Opt {
             Opt::PadRepeatInterval => "horizon.options.repeat_interval",
             Opt::PadInvertX => "horizon.options.invert_x",
             Opt::PadInvertY => "horizon.options.invert_y",
+            Opt::PadAimAssist => "horizon.options.aim_assist",
             Opt::PadCraftOnServers => "horizon.options.craft_on_servers",
             Opt::PadToggleSneak => "horizon.options.sneak_button",
             Opt::PadMoveDeadzone => "horizon.options.move_deadzone",
@@ -916,6 +917,7 @@ impl Opt {
             }),
             Opt::PadInvertX => on_off(s.controller.invert_x),
             Opt::PadInvertY => on_off(s.controller.invert_y),
+            Opt::PadAimAssist => on_off(s.controller.aim_assist),
             Opt::PadGyro => tr(match s.controller.gyro {
                 gamepad::GyroMode::Off => "options.off",
                 gamepad::GyroMode::Always => "horizon.options.gyro.always",
@@ -1256,6 +1258,7 @@ impl Opt {
             }
             Opt::PadInvertX => s.controller.invert_x = !s.controller.invert_x,
             Opt::PadInvertY => s.controller.invert_y = !s.controller.invert_y,
+            Opt::PadAimAssist => s.controller.aim_assist = !s.controller.aim_assist,
             Opt::PadGyro => {
                 let all = gamepad::GyroMode::ALL;
                 let i = all

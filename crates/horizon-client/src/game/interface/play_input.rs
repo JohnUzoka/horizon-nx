@@ -493,6 +493,7 @@ impl Game<'_> {
     /// Turns the view by what the devices give this frame (`Entity.turn`).
     pub(super) fn input_look(&mut self, seconds: f32) {
         self.pad_look(seconds);
+        self.drag_look_tick();
     }
 
     /// The keyboard or mouse acted in play (a key or button pressed): it has control again, though

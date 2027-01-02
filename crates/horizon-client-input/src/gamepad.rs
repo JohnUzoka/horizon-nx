@@ -727,6 +727,9 @@ pub struct PadSettings {
     pub gyro_sensitivity: f32,
     pub invert_x: bool,
     pub invert_y: bool,
+    /// The view slows and leans toward a hostile mob near the crosshair while it is turned
+    /// (`aim`), in the player's own worlds. Off by default.
+    pub aim_assist: bool,
     pub move_deadzone: f32,
     pub look_deadzone: f32,
     pub trigger_threshold: f32,
@@ -785,6 +788,7 @@ impl Default for PadSettings {
             gyro_sensitivity: 0.5,
             invert_x: false,
             invert_y: false,
+            aim_assist: false,
             move_deadzone: 0.15,
             look_deadzone: 0.12,
             trigger_threshold: 0.4,
@@ -860,6 +864,7 @@ impl PadSettings {
                 "invertY" => s.invert_y = flag(s.invert_y),
                 "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(0.9),
                 "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(0.9),
+                "aimAssist" => s.aim_assist = flag(s.aim_assist),
                 "triggerThreshold" => {
                     s.trigger_threshold = unit(s.trigger_threshold).clamp(0.1, 0.9)
                 }
@@ -990,12 +995,13 @@ impl PadSettings {
             self.keyboard.name(),
         );
         text.push_str(&format!(
-            "gyro:{}\ngyroSensitivity:{}\ncraftOnServers:{}\ngameplayGuide:{}\npointerSpeed:{}\nscrollSpeed:{}\nrepeatDelay:{}\nrepeatInterval:{}\n",
+            "gyro:{}\ngyroSensitivity:{}\ncraftOnServers:{}\ngameplayGuide:{}\npointerSpeed:{}\nscrollSpeed:{}\nrepeatDelay:{}\nrepeatInterval:{}\naimAssist:{}\n",
             self.gyro.name(),
             self.gyro_sensitivity,
             bool_text(self.craft_on_servers),
             self.guide_detail.name(),
             self.pointer_speed, self.scroll_speed, self.repeat_delay, self.repeat_interval,
+            bool_text(self.aim_assist),
         ));
         for (action, button) in &self.bindings {
             text.push_str(&format!(

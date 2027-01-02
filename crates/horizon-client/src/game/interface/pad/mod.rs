@@ -879,6 +879,7 @@ impl Game<'_> {
         let turn = gamepad::look_delta(self.pad.state.right, settings, seconds, scoping);
         // The cinematic camera eases the stick's turn in and out, as it does the mouse's.
         let (yaw, pitch) = self.pad.look.turn(turn, seconds, self.smooth_camera);
+        let [yaw, pitch] = self.aim_assisted([yaw, pitch]);
         #[cfg(target_os = "horizon")]
         let (yaw, pitch) = {
             // Keep motion separate from the stick's cinematic easing: it must not continue

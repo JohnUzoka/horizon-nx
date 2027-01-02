@@ -345,6 +345,7 @@ impl Split<'_> {
         settings.extras.agent_control &= guest.game.options.control.is_some();
         guest.game.settings = settings;
         guest.game.options.player_name = Some(name.clone());
+        guest.game.options.split_own_world = via.is_ok();
         guest.game.apply_settings();
         let joined = match via {
             Ok(pipe) => guest.game.connect_local(pipe, &name),

@@ -19,6 +19,8 @@ pub(crate) struct Options {
     /// A splitscreen player other than P1: its windows are the split's (P1 alone decides
     /// fullscreen; this game neither asks for it nor adopts it into its options).
     pub(super) split_guest: bool,
+    /// A splitscreen guest in P1's own world, not on a server P1 joined.
+    pub(super) split_own_world: bool,
     /// A splitscreen guest drawn in Window 1, the game's own window: its F11 leaves that
     /// window to P1.
     pub(super) split_in_main_window: bool,
@@ -225,6 +227,7 @@ impl Options {
             frames: None,
             paced_by_split: false,
             split_guest: false,
+            split_own_world: false,
             split_in_main_window: false,
             world_frames: None,
             screenshot_after: None,

@@ -906,6 +906,7 @@ pub enum Opt {
     PadRepeatInterval,
     PadInvertX,
     PadInvertY,
+    PadAimAssist,
     PadCraftOnServers,
     PadToggleSneak,
     PadMoveDeadzone,

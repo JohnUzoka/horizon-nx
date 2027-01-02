@@ -11,6 +11,7 @@
 //! D-pad, a button, or a look gesture on the world) and keeps it until it
 //! lifts, so moving, looking and pressing never take each other's fingers.
 pub mod aim;
+pub mod drag;
 mod draw;
 pub mod layout;
 pub use aim::{

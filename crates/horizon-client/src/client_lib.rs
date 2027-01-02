@@ -40,7 +40,7 @@ pub use horizon_client_render::{
     section_mask, server_terrain, settings, shader_options, shader_pack_list, signs, skins, social,
     sound_engine, sound_events, sound_preview, spans, split_layout, split_map, split_profiles,
     sprites, streaming, structure_block, tab_list, terrain_model, test_block, test_instance_block,
-    testgen, title_edition, trims, ui, vault, weather, widgets, world, worldborder, zip,
+    testgen, title_edition, touch, trims, ui, vault, weather, widgets, world, worldborder, zip,
 };
 pub mod attack_strength;
 pub mod attribute_updates;
@@ -214,6 +214,7 @@ pub use horizon_client_core::scoreboard;
 pub use horizon_client_core::snbt;
 pub use horizon_client_core::text;
 pub use horizon_client_input::actions;
+pub use horizon_client_input::aim;
 pub use horizon_client_input::clipboard;
 pub use horizon_client_input::gamepad;
 pub use horizon_client_input::gameplay_guide;

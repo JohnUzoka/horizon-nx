@@ -218,6 +218,10 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
         ),
         option(Opt::PadInvertY, "Turn the view the other way, up and down."),
         option(
+            Opt::PadAimAssist,
+            "Near a hostile mob, the view turns slower and leans toward it while you turn. Only in your own worlds.",
+        ),
+        option(
             Opt::PadLookDeadzone,
             "How far the right stick moves before the view turns. Raise it if the view drifts.",
         ),
@@ -449,6 +453,7 @@ impl Item {
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),
             Item::Option(Opt::PadInvertY) => Some(c.invert_y),
+            Item::Option(Opt::PadAimAssist) => Some(c.aim_assist),
             Item::Option(Opt::PadCraftOnServers) => Some(c.craft_on_servers),
             _ => None,
         }

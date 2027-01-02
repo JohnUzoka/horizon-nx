@@ -1186,6 +1186,14 @@ real pad, which is how to check a change without the game.
   a pair to aim alongside the right stick. Invert Look X/Y applies to gyro too.
   The sensor stops when gyro aiming is inactive, including in menus and when
   the game loses focus.
+- While you play, a finger on the touch screen turns the view (`touch::drag`): a drag looks
+  around (across the whole screen turns half round at the default Look Sensitivity, and Invert
+  Look applies), a short tap attacks as a click does, and a finger held still mines. Menus keep
+  the finger as the pointer. In splitscreen it turns the player whose view it lands on.
+- **Aim Assist** (Controller → General → Look, off by default) slows the view and leans it toward
+  a hostile mob within 8 degrees of the crosshair, 24 blocks and in sight, only while you turn
+  it with the right stick or a finger (`aim`). It acts in your own worlds (a splitscreen guest
+  of yours included), never on another's server, and never toward players or animals.
 - Rumble drives both vibration devices of the controller in use: the strong
   motor's level on the low band (160 Hz) and the weak one's on the high band
   (320 Hz).

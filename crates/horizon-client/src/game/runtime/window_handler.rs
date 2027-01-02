@@ -195,6 +195,24 @@ impl Game<'_> {
         // Who caused it, before the event is handled: the trace wants the
         // window's own keys, never the ones the socket made up.
         self.trace_window_event(origin, &event);
+        // The Switch's touch screen: in play a finger turns the view (`world_touch`); the click
+        // its winit patch makes of that finger is dropped.
+        if let WindowEvent::Touch(touch) = event {
+            if self.world_touch(touch) {
+                self.touch_click = cfg!(target_os = "horizon");
+            }
+            return;
+        }
+        if self.touch_click
+            && let WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } = event
+        {
+            self.touch_click = state == ElementState::Pressed;
+            return;
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {

@@ -319,14 +319,14 @@ impl<'a> Split<'a> {
         PhysicalPosition::new(at.x - f64::from(x), at.y - f64::from(y))
     }
 
-    /// The answer a tap at `at` in window `id` gives the join strip on a player's view there.
-    fn join_tap(&self, id: WindowId, at: PhysicalPosition<f64>) -> Option<MenuJob> {
-        if self.surfaces.is_empty() {
-            return self.host.join_tap(at);
-        }
+    /// The player whose view in window `id` is under `at`, and `at` in that view.
+    fn view_at(
+        &self,
+        id: WindowId,
+        at: PhysicalPosition<f64>,
+    ) -> Option<(usize, PhysicalPosition<f64>)> {
         let surface = self.surfaces.iter().position(|s| s.window.id() == id)?;
-        let (player, at) = self
-            .views()
+        self.views()
             .iter()
             .enumerate()
             .find_map(|(i, (s, [x, y], size))| {
@@ -334,8 +334,38 @@ impl<'a> Split<'a> {
                 let inside = (0.0..f64::from(size.width)).contains(&at.x)
                     && (0.0..f64::from(size.height)).contains(&at.y);
                 (*s == surface && inside).then_some((i, at))
-            })?;
+            })
+    }
+
+    /// The answer a tap at `at` in window `id` gives the join strip on a player's view there.
+    fn join_tap(&self, id: WindowId, at: PhysicalPosition<f64>) -> Option<MenuJob> {
+        if self.surfaces.is_empty() {
+            return self.host.join_tap(at);
+        }
+        let (player, at) = self.view_at(id, at)?;
         self.game(player)?.join_tap(at)
+    }
+
+    /// A finger on the views: it turns the view of the player it lands on (`world_touch`), and
+    /// stays theirs until it lifts.
+    fn view_touch(&mut self, id: WindowId, touch: Touch) {
+        let players = match touch.phase {
+            TouchPhase::Started => match self.view_at(id, touch.location) {
+                Some((i, _)) => i..i + 1,
+                None => return,
+            },
+            // Each game knows its own finger.
+            _ => 0..self.players(),
+        };
+        for i in players {
+            self.turn(i);
+            if let Some(game) = self.game_mut(i)
+                && game.world_touch(touch)
+            {
+                self.tap_click = cfg!(target_os = "horizon");
+            }
+        }
+        self.turn(0);
     }
 
     /// Player `i`'s name (0 = P1).
@@ -663,6 +693,11 @@ impl ApplicationHandler for Split<'_> {
         {
             self.tap_click = state == ElementState::Pressed;
             return;
+        }
+        if !self.surfaces.is_empty()
+            && let WindowEvent::Touch(touch) = event
+        {
+            return self.view_touch(id, touch);
         }
         if self.surfaces.is_empty() {
             return self.host.window_event(event_loop, id, event);
