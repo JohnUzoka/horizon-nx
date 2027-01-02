@@ -77,9 +77,11 @@ none and counts as 0.0.0, so any release updates it.
 The release is built from a committed release branch, with these steps. The helper that once automated
 them lives in the maintainer's own tooling and is not part of this repository.
 
-1. Build the NRO with `HORIZON_SWITCH_VERSION=VERSION` and `HX_NACP_VERSION=VERSION` set, for example
-   `sh packaging/switch/build.sh deko3d /path/to/out/horizon.nro`. The release commit must be checked out
-   and pushed.
+1. Build the NRO with `HORIZON_SWITCH_VERSION=VERSION`, `HX_NACP_VERSION=VERSION` and
+   `HORIZON_MSA_CLIENT_ID=cd57787f-9fe5-48bb-ab48-3613874ccfc0` set (this fork's public app ID for
+   Microsoft sign-in; `build.sh` refuses a release without one), for example
+   `sh packaging/switch/build.sh deko3d /path/to/out/horizon.nro`. The release commit must be checked
+   out and pushed.
 2. Write `horizon.nro.sha256` (`sha256sum horizon.nro`) and `release.json` with `schema` 2, `target`
    `switch`, `repository`, `version`, `tag` and the built commit's full revision.
 3. Pack `horizon-switch-VERSION.zip` with `switch/horizon/horizon.nro` and the `switch/horizon/client.txt`

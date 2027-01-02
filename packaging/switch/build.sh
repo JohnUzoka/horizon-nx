@@ -25,8 +25,9 @@
 #   HX_TARGET_DIR    a cargo target directory to mount instead of this checkout's target/
 #   HORIZON_SWITCH_VERSION, HX_NACP_VERSION  passed through (release builds)
 #   HORIZON_MSA_CLIENT_ID  passed through: the Azure app's public client ID, built in for Microsoft
-#                    sign-in (msa.rs option_env!; env.txt still overrides it). Release builds set it
-#                    from the repository variable of the same name (docs/microsoft-account.md)
+#                    sign-in (msa.rs option_env!; env.txt still overrides it). Required with
+#                    HORIZON_SWITCH_VERSION: a release without it can't sign anyone in
+#                    (docs/switch-updates.md)
 #   BEVY_HORIZON_DEKO3D_DEBUG  deko3d: set (to anything) to link deko3d's validating debug library,
 #                    which reports misuse and GPU faults to sdmc:/switch/deko3d.log
 #   HORIZON_GAME_BUILD_ID  the build's identity (default: this checkout's commit, read here: a git
@@ -95,6 +96,10 @@ target_mount=
 if [ -n "${HX_TARGET_DIR:-}" ]; then
     mkdir -p "$HX_TARGET_DIR"
     target_mount="-v $HX_TARGET_DIR:/src/horizon/target"
+fi
+if [ -n "${HORIZON_SWITCH_VERSION:-}" ] && [ -z "${HORIZON_MSA_CLIENT_ID:-}" ]; then
+    echo "error: a release build (HORIZON_SWITCH_VERSION) needs HORIZON_MSA_CLIENT_ID (docs/switch-updates.md)" >&2
+    exit 1
 fi
 if [ -z "${HORIZON_GAME_BUILD_ID:-}" ]; then
     HORIZON_GAME_BUILD_ID=$(git -C "$root" rev-parse HEAD)
